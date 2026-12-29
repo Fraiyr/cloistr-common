@@ -84,6 +84,22 @@ export RELAY_LIST=wss://my-relay.com
 export USE_CLOISTR_FALLBACK=false
 ```
 
+A failed read is an error (`relayprefs.ErrReadFailed`), never the defaults, and is not cached. Use your service's own relays until the next call succeeds.
+
+### relayread
+
+Reads stored events from a relay without mistaking a failed read for an empty one. go-nostr's `Relay.QuerySync` returns an empty list and **no error** when the relay answers `CLOSED`, drops the connection or runs out of time.
+
+```go
+events, err := relayread.Query(ctx, relay, filter)
+if err != nil {
+    return err // errors.Is(err, relayread.ErrNoAnswer): do not treat as "none"
+}
+// len(events) == 0 now means the relay really has none
+```
+
+Required before replacing any replaceable or addressable event.
+
 ### platform
 
 Unified access control, quota management, and usage tracking for Cloistr services. Supports both platform mode (shared PostgreSQL) and standalone mode (config-based).

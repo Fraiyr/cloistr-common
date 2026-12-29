@@ -2,9 +2,14 @@ package relayprefs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 )
+
+// ErrReadFailed means the preferences could not be read. It is never the same as
+// "this user has none", which returns the defaults.
+var ErrReadFailed = errors.New("relay preferences could not be read")
 
 // Client provides relay preference discovery for Cloistr services.
 type Client struct {
@@ -46,6 +51,10 @@ func NewClientFromEnv() (*Client, error) {
 //  6. CloistrRelay (if UseCloistrFallback=true)
 //
 // If no cloistr-relays event is found, falls back to NIP-65, then config defaults.
+//
+// Defaults mean "this user has no preferences", so they are returned only when
+// a source said so. If none could, the error wraps ErrReadFailed and nothing is
+// cached: the caller may use its own relays for now, and the next call asks again.
 func (c *Client) GetRelayPrefs(ctx context.Context, pubkey string) (*RelayPrefs, error) {
 	// 1. Check cache first
 	if prefs, ok := c.cache.Get(pubkey); ok {
@@ -53,25 +62,24 @@ func (c *Client) GetRelayPrefs(ctx context.Context, pubkey string) (*RelayPrefs,
 	}
 
 	// Try the query chain for cloistr-relays
-	prefs, err := c.queryChain(ctx, pubkey, true)
-	if err != nil {
-		return nil, err
-	}
-
+	prefs, cloistrErr := c.queryChain(ctx, pubkey, true)
 	if prefs != nil {
 		c.cache.Set(pubkey, prefs)
 		return prefs, nil
 	}
 
 	// No cloistr-relays found - try NIP-65 fallback
-	prefs, err = c.queryChain(ctx, pubkey, false)
-	if err != nil {
-		return nil, err
-	}
-
+	prefs, err := c.queryChain(ctx, pubkey, false)
 	if prefs != nil {
-		c.cache.Set(pubkey, prefs)
+		// Not cached if the first read failed: cloistr-relays would win over
+		// this, and may exist.
+		if cloistrErr == nil {
+			c.cache.Set(pubkey, prefs)
+		}
 		return prefs, nil
+	}
+	if err := errors.Join(cloistrErr, err); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrReadFailed, err)
 	}
 
 	// Still nothing - use configured defaults or Cloistr relay
@@ -83,77 +91,76 @@ func (c *Client) GetRelayPrefs(ctx context.Context, pubkey string) (*RelayPrefs,
 // queryChain tries each source in order until preferences are found.
 // If cloistrRelays is true, queries for kind:30078 d=cloistr-relays.
 // If false, queries for kind:10002 (NIP-65).
+//
+// Nil preferences with a nil error mean there are none. That takes a relay's own
+// answer; a discovery service only indexes relays, so its "none" counts only
+// when no relay failed. Otherwise the error says what failed.
 func (c *Client) queryChain(ctx context.Context, pubkey string, cloistrRelays bool) (*RelayPrefs, error) {
-	// 2. Internal discovery
-	if c.config.InternalDiscovery != "" {
-		prefs, err := queryDiscovery(ctx, c.config.InternalDiscovery, pubkey)
-		if err != nil {
-			log.Printf("relayprefs: internal discovery error: %v", err)
-		} else if prefs != nil {
-			return prefs, nil
+	var failures []error
+	relayAnswered := false
+
+	discovery := func(name, url string) *RelayPrefs {
+		if url == "" {
+			return nil
 		}
+		prefs, err := queryDiscovery(ctx, url, pubkey)
+		if err != nil {
+			log.Printf("relayprefs: %s discovery error: %v", name, err)
+			failures = append(failures, fmt.Errorf("%s discovery: %w", name, err))
+		}
+		return prefs
+	}
+	relay := func(url string) *RelayPrefs {
+		if url == "" {
+			return nil
+		}
+		query := queryRelayForNIP65
+		if cloistrRelays {
+			query = queryRelayForCloistrPrefs
+		}
+		prefs, err := query(ctx, url, pubkey)
+		if err != nil {
+			log.Printf("relayprefs: relay query error (%s): %v", url, err)
+			failures = append(failures, fmt.Errorf("relay %s: %w", url, err))
+			return nil
+		}
+		relayAnswered = true
+		return prefs
+	}
+
+	// 2. Internal discovery
+	if prefs := discovery("internal", c.config.InternalDiscovery); prefs != nil {
+		return prefs, nil
 	}
 
 	// 3. Direct relay queries
 	for _, relayURL := range c.config.QueryRelays {
-		var prefs *RelayPrefs
-		var err error
-		if cloistrRelays {
-			prefs, err = queryRelayForCloistrPrefs(ctx, relayURL, pubkey)
-		} else {
-			prefs, err = queryRelayForNIP65(ctx, relayURL, pubkey)
-		}
-		if err != nil {
-			log.Printf("relayprefs: relay query error (%s): %v", relayURL, err)
-			continue
-		}
-		if prefs != nil {
+		if prefs := relay(relayURL); prefs != nil {
 			return prefs, nil
 		}
 	}
 
 	// 4. External discovery
-	if c.config.ExternalDiscovery != "" {
-		prefs, err := queryDiscovery(ctx, c.config.ExternalDiscovery, pubkey)
-		if err != nil {
-			log.Printf("relayprefs: external discovery error: %v", err)
-		} else if prefs != nil {
+	if prefs := discovery("external", c.config.ExternalDiscovery); prefs != nil {
+		return prefs, nil
+	}
+
+	// 5 & 6. Cloistr fallback: discovery first (faster), then the relay.
+	// An empty URL is skipped, so a Config built in code without the Cloistr
+	// URLs never reaches a hardcoded host.
+	if c.config.UseCloistrFallback {
+		if prefs := discovery("cloistr", c.config.CloistrDiscovery); prefs != nil {
+			return prefs, nil
+		}
+		if prefs := relay(c.config.CloistrRelay); prefs != nil {
 			return prefs, nil
 		}
 	}
 
-	// 5 & 6. Cloistr fallback
-	// An empty URL is skipped, so a Config built in code without the Cloistr
-	// URLs never reaches a hardcoded host.
-	if c.config.UseCloistrFallback {
-		// Try Cloistr discovery first (faster)
-		if c.config.CloistrDiscovery != "" {
-			prefs, err := queryDiscovery(ctx, c.config.CloistrDiscovery, pubkey)
-			if err != nil {
-				log.Printf("relayprefs: cloistr discovery error: %v", err)
-			} else if prefs != nil {
-				return prefs, nil
-			}
-		}
-
-		// Fall back to direct relay query
-		if c.config.CloistrRelay != "" {
-			var prefs *RelayPrefs
-			var queryErr error
-			if cloistrRelays {
-				prefs, queryErr = queryRelayForCloistrPrefs(ctx, c.config.CloistrRelay, pubkey)
-			} else {
-				prefs, queryErr = queryRelayForNIP65(ctx, c.config.CloistrRelay, pubkey)
-			}
-			if queryErr != nil {
-				log.Printf("relayprefs: cloistr relay error: %v", queryErr)
-			} else if prefs != nil {
-				return prefs, nil
-			}
-		}
+	if relayAnswered {
+		return nil, nil
 	}
-
-	return nil, nil
+	return nil, errors.Join(failures...)
 }
 
 // defaultPrefs returns default relay preferences when nothing is found.

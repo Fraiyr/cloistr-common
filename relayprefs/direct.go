@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-common/relayread"
 )
 
 const (
@@ -40,7 +42,7 @@ func queryRelayForCloistrPrefs(ctx context.Context, relayURL, pubkey string) (*R
 		Limit: 1,
 	}
 
-	events, err := relay.QuerySync(ctx, filter)
+	events, err := relayread.Query(ctx, relay, filter)
 	if err != nil {
 		return nil, fmt.Errorf("querying relay: %w", err)
 	}
@@ -69,7 +71,7 @@ func queryRelayForNIP65(ctx context.Context, relayURL, pubkey string) (*RelayPre
 		Limit:   1,
 	}
 
-	events, err := relay.QuerySync(ctx, filter)
+	events, err := relayread.Query(ctx, relay, filter)
 	if err != nil {
 		return nil, fmt.Errorf("querying relay: %w", err)
 	}
