@@ -203,6 +203,10 @@ relay, err := nostr.RelayConnect(ctx, url, nostr.WithHTTPClient(relays.HTTPClien
 | `SAFEFETCH_ALLOWED_HOSTS` | Names exempt from the address rules, as `host` or `host:port` | `auth.example.org` |
 | `SAFEFETCH_ALLOWED_ADDRS` | Not-public addresses or ranges that may be opened, for a self-hoster's own network | `192.168.1.0/24` |
 
+`SAFEFETCH_DENIED_ADDRS` also refuses the deployment's own public names, since they lead to those addresses. A service that has to open some of them (checking a NIP-05 name on its own domain, its own public relay) lists exactly those hosts in `SAFEFETCH_ALLOWED_HOSTS`, for example `example.org,relay.example.org`. Never list an admin or account host there: anyone who may choose an address can open what is listed.
+
+`MaxBytes` is for one answer or one WebSocket message; go-nostr sets its own message limit (33 MB). `MaxConnBytes` limits everything one WebSocket receives, also under go-nostr: 32 MB unless set. Set it lower for a short query, and negative for a subscription that stays open.
+
 Do not use it for addresses from the service's own configuration (a database, an in-cluster relay). A refusal is faster than a time-out, so answer in the background or after a fixed time where that difference matters. A service whose network lets it out only through a proxy cannot use it.
 
 ### errors

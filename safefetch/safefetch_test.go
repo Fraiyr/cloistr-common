@@ -338,6 +338,106 @@ func TestSizeLimit(t *testing.T) {
 	}
 }
 
+// A server that answers with a switch of protocols nobody asked for: the body
+// would be the bare connection, without a limit.
+func TestSwitchingProtocolsUnasked(t *testing.T) {
+	for _, upgrade := range []string{"websocket", "anything", ""} {
+		var sent atomic.Int64
+		srv := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			head := "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+			if upgrade != "" {
+				head += "Upgrade: " + upgrade + "\r\n"
+			}
+			_, _ = io.WriteString(conn, head+"\r\n")
+			for range 20 {
+				n, err := conn.Write(make([]byte, 1<<20))
+				sent.Add(int64(n))
+				if err != nil {
+					return
+				}
+			}
+		})
+		c := mustNew(t, local(Config{MaxBytes: 1000}))
+		res, err := c.Get(context.Background(), srv.URL)
+		if err == nil {
+			n, _ := io.Copy(io.Discard, res.Body)
+			_ = res.Body.Close()
+			t.Fatalf("Upgrade %q: accepted, and %d bytes read", upgrade, n)
+		}
+		wantRefused(t, err, ErrNotAsked)
+
+		// The same through a library that was given the client.
+		if res, err := c.HTTPClient().Get(srv.URL); !errors.Is(err, ErrNotAsked) {
+			_ = res.Body.Close()
+			t.Errorf("Upgrade %q, HTTPClient: %v", upgrade, err)
+		}
+		srv.CloseClientConnections()
+	}
+}
+
+// A WebSocket that sends without end, in messages that are each small enough.
+func TestConnectionLimit(t *testing.T) {
+	srv := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		for range 200 {
+			if conn.Write(r.Context(), websocket.MessageText, bytes.Repeat([]byte("a"), 1000)) != nil {
+				return
+			}
+		}
+		_, _, _ = conn.Read(r.Context())
+	})
+	at := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	read := func(cfg Config) (total int) {
+		conn, err := mustNew(t, local(cfg)).DialWebSocket(ctx, at)
+		if err != nil {
+			t.Fatal(Detail(err))
+		}
+		defer func() { _ = conn.CloseNow() }()
+		for total < 200_000 {
+			_, msg, err := conn.Read(ctx)
+			if err != nil {
+				return total
+			}
+			total += len(msg)
+		}
+		return total
+	}
+	if n := read(Config{MaxConnBytes: 50_000}); n < 40_000 || n > 50_000 {
+		t.Errorf("%d bytes read with a limit of 50000", n)
+	}
+	for _, limit := range []int64{0, -1} {
+		if n := read(Config{MaxConnBytes: limit}); n != 200_000 {
+			t.Errorf("MaxConnBytes %d: %d bytes read, want all", limit, n)
+		}
+	}
+	if c := mustNew(t, Config{}); c.maxConnBytes != DefaultMaxConnBytes {
+		t.Errorf("default = %d", c.maxConnBytes)
+	}
+
+	// go-nostr reads through the same connection, so the limit holds there too.
+	relay, err := nostr.RelayConnect(ctx, at, nostr.WithHTTPClient(mustNew(t, local(Config{MaxConnBytes: 50_000})).HTTPClient()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = relay.Close() }()
+	select {
+	case <-relay.Context().Done():
+	case <-ctx.Done():
+		t.Error("go-nostr's connection went on past the limit")
+	}
+}
+
 func TestTimeLimit(t *testing.T) {
 	stop := make(chan struct{})
 	srv := serve(t, func(w http.ResponseWriter, r *http.Request) {

@@ -36,6 +36,7 @@ const (
 	DefaultTimeout      = 10 * time.Second
 	DefaultMaxBytes     = 1 << 20
 	DefaultMaxRedirects = 3
+	DefaultMaxConnBytes = 32 << 20
 )
 
 // Message is the text of every error this package returns for a fetch.
@@ -47,6 +48,7 @@ var (
 	ErrNotAllowed       = errors.New("address not allowed")
 	ErrTooManyRedirects = errors.New("too many redirects")
 	ErrTooLarge         = errors.New("answer too large")
+	ErrNotAsked         = errors.New("switched protocols without being asked")
 )
 
 // Config sets the limits. The zero value is usable and the strictest.
@@ -80,6 +82,10 @@ type Config struct {
 	// MaxBytes limits an answer's body as the caller reads it (unpacked), and a
 	// single WebSocket message. Zero means DefaultMaxBytes.
 	MaxBytes int64
+	// MaxConnBytes limits all that one WebSocket connection may receive, whatever
+	// library reads it; the connection ends there. Zero means
+	// DefaultMaxConnBytes, negative no limit, for a subscription that stays open.
+	MaxConnBytes int64
 	// MaxRedirects: zero means DefaultMaxRedirects, negative none.
 	MaxRedirects int
 }
@@ -88,6 +94,7 @@ type Config struct {
 type Client struct {
 	timeout      time.Duration
 	maxBytes     int64
+	maxConnBytes int64 // negative: no limit
 	maxRedirects int
 	allowHTTP    bool
 	anyPort      bool
@@ -106,6 +113,7 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{
 		timeout:      cfg.Timeout,
 		maxBytes:     cfg.MaxBytes,
+		maxConnBytes: cfg.MaxConnBytes,
 		maxRedirects: cfg.MaxRedirects,
 		allowHTTP:    cfg.AllowHTTP,
 		anyPort:      cfg.AnyPort,
@@ -119,6 +127,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	if c.maxBytes == 0 {
 		c.maxBytes = DefaultMaxBytes
+	}
+	if c.maxConnBytes == 0 {
+		c.maxConnBytes = DefaultMaxConnBytes
 	}
 	if c.maxRedirects == 0 {
 		c.maxRedirects = DefaultMaxRedirects
@@ -277,9 +288,19 @@ func (t roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The body of a WebSocket is the connection itself.
 	if res.StatusCode != http.StatusSwitchingProtocols {
 		res.Body = &limitedBody{ReadCloser: res.Body, left: t.c.maxBytes}
+		return res, nil
+	}
+	// From here on the body is the connection itself. A server may answer so to
+	// any request, so it counts only if this one asked for a WebSocket.
+	conn, ok := res.Body.(io.ReadWriteCloser)
+	if !ok || !strings.EqualFold(req.Header.Get("Upgrade"), "websocket") || !strings.EqualFold(res.Header.Get("Upgrade"), "websocket") {
+		_ = res.Body.Close()
+		return nil, ErrNotAsked
+	}
+	if t.c.maxConnBytes > 0 {
+		res.Body = &limitedConn{limitedBody{ReadCloser: conn, left: t.c.maxConnBytes}, conn}
 	}
 	return res, nil
 }
@@ -416,6 +437,12 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 		return n - 1, ErrTooLarge
 	}
 	return n, err
+}
+
+// limitedConn is limitedBody for a connection, which is written to as well.
+type limitedConn struct {
+	limitedBody
+	io.Writer
 }
 
 // quietBody gives read errors the same text as every other.
