@@ -121,3 +121,36 @@ func TestNIP46RepeatsOnlyOnceAndNotAfterCancel(t *testing.T) {
 		})
 	}
 }
+
+func TestNIP46NeverRepeatsConnect(t *testing.T) {
+	b := newStubBunker(t)
+	s := connectStub(t, b)
+	s.repeatAfter = 30 * time.Millisecond
+	var u unheard
+	u.install(b, func(int) (bool, time.Duration) { return false, 0 })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := s.rpc(ctx, "connect", s.target, "secret"); err == nil {
+		t.Fatal("connect succeeded without an answer")
+	}
+	if sent, _ := u.counts(); sent != 1 {
+		t.Errorf("sent %d times, want 1", sent)
+	}
+}
+
+func TestNIP46NoRepeatAfterASleep(t *testing.T) {
+	b := newStubBunker(t)
+	s := connectStub(t, b)
+	s.repeatAfter = 30 * time.Millisecond
+	s.now = func() nostr.Timestamp { return nostr.Now() + 3600 } // the timers stood still meanwhile
+	var u unheard
+	u.install(b, func(int) (bool, time.Duration) { return false, 0 })
+
+	if err := signNote(t, s, 300*time.Millisecond); err == nil {
+		t.Fatal("SignEvent succeeded without an answer")
+	}
+	if sent, _ := u.counts(); sent != 1 {
+		t.Errorf("sent %d times, want 1", sent)
+	}
+}
