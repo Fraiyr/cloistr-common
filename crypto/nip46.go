@@ -12,12 +12,21 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip04"
 	"github.com/nbd-wtf/go-nostr/nip44"
 	"github.com/nbd-wtf/go-nostr/nip46"
 )
+
+// repeatAfter is how long a request goes unanswered before it is sent again.
+const repeatAfter = 8 * time.Second
+
+// repeatUntil is the age in seconds, by the wall clock, past which a request is
+// not sent again. Timers stand still while a computer sleeps, and by then the
+// bunker may have forgotten the event ID and would sign, or ask, again.
+const repeatUntil = 20
 
 // NIP46Signer delegates every operation to a NIP-46 remote signer (a
 // "bunker"), so the user's secret key never enters this process. It talks to
@@ -30,6 +39,13 @@ import (
 // bunker is lost (NIP-46 events are ephemeral; relays do not store them) and
 // the call hangs until its deadline. Here every request waits until at least
 // one relay is listening for replies.
+//
+// The bunker may not be listening either, and a request nobody heard is lost.
+// So one that is not answered within 8 seconds goes out once more, as the same
+// signed event: a bunker handles an event ID once and does not sign twice. Give
+// calls a deadline well beyond that. Two exceptions: connect is never repeated,
+// as its secret may be used up by the first one and the repeat refused, and
+// nothing is repeated once it is over 20 seconds old, as after a sleep.
 type NIP46Signer struct {
 	clientSK string
 	target   string // the bunker's own public key, from the bunker URL
@@ -41,6 +57,9 @@ type NIP46Signer struct {
 	ready    chan struct{} // closed once any relay has the reply subscription open
 	serial   atomic.Uint64
 	secret   *regexp.Regexp // matches the connect secret, see redact; nil if there is none
+
+	repeatAfter time.Duration          // repeatAfter, shorter in tests
+	now         func() nostr.Timestamp // the wall clock, set in tests
 
 	mu      sync.Mutex
 	waiting map[string]chan nip46.Response
@@ -97,6 +116,9 @@ func ConnectNIP46Signer(ctx context.Context, clientSK, bunkerURL string) (*NIP46
 		ready:    make(chan struct{}),
 		waiting:  map[string]chan nip46.Response{},
 		secret:   secretRE,
+
+		repeatAfter: repeatAfter,
+		now:         nostr.Now,
 	}
 	s.listen(life, clientPK)
 
@@ -269,26 +291,43 @@ func (s *NIP46Signer) rpc(ctx context.Context, method string, params ...string) 
 	case <-ctx.Done():
 		return "", fmt.Errorf("no bunker relay reachable: %w", context.Cause(ctx))
 	}
-	for _, url := range s.relays {
-		go func() {
-			if relay, err := s.pool.EnsureRelay(url); err == nil {
-				_ = relay.Publish(ctx, evt)
-			}
-		}()
+	send := func(wanted func() bool) {
+		for _, url := range s.relays {
+			go func() {
+				if relay, err := s.pool.EnsureRelay(url); err == nil && wanted() {
+					_ = relay.Publish(ctx, evt)
+				}
+			}()
+		}
 	}
+	send(func() bool { return true })
 
-	select {
-	case resp := <-ch:
-		if resp.Result == "auth_url" {
-			return "", fmt.Errorf("bunker wants the user to authorize this client at %s", s.redact(resp.Error))
+	unheard := time.NewTimer(s.repeatAfter)
+	defer unheard.Stop()
+	var resp nip46.Response
+	for waiting := true; waiting; {
+		select {
+		case resp = <-ch:
+			waiting = false
+		case <-unheard.C:
+			// Checked again once a relay is reached: reconnecting takes time.
+			wanted := func() bool {
+				return ctx.Err() == nil && s.now()-evt.CreatedAt <= repeatUntil
+			}
+			if method != "connect" && wanted() {
+				send(wanted)
+			}
+		case <-ctx.Done():
+			return "", fmt.Errorf("no reply from bunker: %w", context.Cause(ctx))
 		}
-		if resp.Error != "" {
-			return "", fmt.Errorf("bunker refused: %s", s.redact(resp.Error))
-		}
-		return resp.Result, nil
-	case <-ctx.Done():
-		return "", fmt.Errorf("no reply from bunker: %w", context.Cause(ctx))
 	}
+	if resp.Result == "auth_url" {
+		return "", fmt.Errorf("bunker wants the user to authorize this client at %s", s.redact(resp.Error))
+	}
+	if resp.Error != "" {
+		return "", fmt.Errorf("bunker refused: %s", s.redact(resp.Error))
+	}
+	return resp.Result, nil
 }
 
 // Close drops the relay connections. The signer is unusable afterwards.
