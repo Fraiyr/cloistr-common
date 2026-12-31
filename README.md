@@ -174,6 +174,37 @@ Configure via environment variables:
 | `QuotaTypeSigningRequestsDaily` | Signing requests per day |
 | `QuotaTypeEmailStorageBytes` | Email storage in bytes |
 
+### safefetch
+
+Fetch helper with limits, for every address a user or somebody outside has chosen (HTTP and WebSocket). Public addresses only, checked as the connection is opened and again on each redirect; no proxy; https and wss only; limits on time, size, redirects and ports. Every error reads "could not be reached".
+
+```go
+import "git.aegis-hq.xyz/coldforge/cloistr-common/safefetch"
+
+// Once, at startup. Refuse to start on error: it names the setting.
+client, err := safefetch.NewFromEnv(safefetch.Config{MaxBytes: 256 << 10})
+
+res, err := client.Get(ctx, address)
+if err != nil {
+    log.Printf("fetch: %s", safefetch.Detail(err)) // the reason, for the log only
+    return err                                     // "could not be reached"
+}
+defer res.Body.Close()
+body, err := io.ReadAll(res.Body) // fails above MaxBytes
+
+// WebSocket, and a relay through go-nostr. Relays use many ports: AnyPort.
+conn, err := client.DialWebSocket(ctx, "wss://...")
+relay, err := nostr.RelayConnect(ctx, url, nostr.WithHTTPClient(relays.HTTPClient()))
+```
+
+| Variable | Purpose | Example |
+|----------|---------|---------|
+| `SAFEFETCH_DENIED_ADDRS` | The deployment's own public addresses. **Required**; `none` if there are none | `203.0.113.7` |
+| `SAFEFETCH_ALLOWED_HOSTS` | Names exempt from the address rules, as `host` or `host:port` | `auth.example.org` |
+| `SAFEFETCH_ALLOWED_ADDRS` | Not-public addresses or ranges that may be opened, for a self-hoster's own network | `192.168.1.0/24` |
+
+Do not use it for addresses from the service's own configuration (a database, an in-cluster relay). A refusal is faster than a time-out, so answer in the background or after a fixed time where that difference matters. A service whose network lets it out only through a proxy cannot use it.
+
 ### errors
 
 Standardized API error types following the potato-grade design format. All error responses include a machine-readable code, human-readable message, and optional retry guidance.
