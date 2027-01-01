@@ -7,14 +7,19 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
-func line(t *testing.T, level slog.Level, log func(*slog.Logger)) string {
+func line(t *testing.T, level slog.Level, log func(*slog.Logger), drop ...string) string {
 	t.Helper()
 	var buf bytes.Buffer
-	log(slog.New(New(&buf, level)))
+	log(slog.New(New(&buf, level, drop...)))
 	return buf.String()
 }
 
@@ -211,5 +216,88 @@ func TestLevel(t *testing.T) {
 	}
 	if got := line(t, slog.LevelWarn, func(l *slog.Logger) { l.Info("quiet"); l.Warn("loud") }); strings.Contains(got, "quiet") || !strings.Contains(got, "loud") {
 		t.Errorf("at warn: %s", got)
+	}
+}
+
+type event struct{ Username, Content, Note string }
+
+func (e event) String() string {
+	b, _ := json.Marshal(map[string]string{"username": e.Username, "note": e.Note})
+	return string(b)
+}
+
+type selfish struct {
+	N    int
+	Self *selfish
+}
+
+// What is never written is not written one level down either, however deep and
+// in whatever it stands.
+func TestNestedValuesAreCleaned(t *testing.T) {
+	type person struct {
+		Username string
+		Label    string `json:"board"`
+		N        int
+		hidden   string
+	}
+	who := map[string]any{"username": "alice", "board": "Umzug", "n": 7}
+	for name, v := range map[string]any{
+		"map":              who,
+		"map of strings":   map[string]string{"username": "alice", "Board": "Umzug", "n": "7"},
+		"map in a map":     map[string]any{"in": who},
+		"map in a list":    []any{who, []map[string]any{who}},
+		"struct":           person{"alice", "Umzug", 7, "alice"},
+		"pointer":          &person{"alice", "Umzug", 7, "alice"},
+		"structs":          []person{{"alice", "Umzug", 7, "alice"}},
+		"its own text":     event{"alice", "Umzug", "7"},
+		"JSON":             json.RawMessage(`{"username":"alice","in":[{"board":"Umzug","n":7}]}`),
+		"JSON as bytes":    []byte(`[{"username":"alice","n":7}]`),
+		"headers":          map[string][]string{"User-Agent": {"alice"}, "Cookie": {"alice"}, "N": {"7"}},
+		"a group in a map": map[string]any{"in": slog.GroupValue(slog.String("username", "alice"), slog.Int("n", 7))},
+	} {
+		for how, got := range map[string]string{
+			"line": line(t, slog.LevelInfo, func(l *slog.Logger) { l.Info("x", "v", v) }, "board"),
+			"with": line(t, slog.LevelInfo, func(l *slog.Logger) { l.With("v", v).Info("x") }, "board"),
+		} {
+			if strings.Contains(got, "alice") || strings.Contains(got, "Umzug") || !strings.Contains(got, "7") {
+				t.Errorf("%s, %s: %s", name, how, got)
+			}
+		}
+	}
+}
+
+func TestNestedValuesKeepTheirShape(t *testing.T) {
+	round := &selfish{N: 1}
+	round.Self = round
+	var none *selfish
+	raw := [32]byte{1, 2, 3, 4, 5}
+	got := line(t, slog.LevelInfo, func(l *slog.Logger) {
+		l.Info("x", "m", map[string]any{"b": 1, "a": []int{1, 2}, "ok": true, "client_net": "203.0.113.77", key: nil, "err": errors.New("no " + key)},
+			"round", round, "none", none, "raw", raw, "bytes", raw[:], "took", map[string]any{"d": 3 * time.Second},
+			"from", &net.TCPAddr{IP: net.ParseIP("203.0.113.77"), Port: 80}, "long", make([]int, 5000))
+	})
+	for _, kept := range []string{`"m":{"a":[1,2],"ab12ab12...":null,"b":1,"client_net":"203.0.113.0/24","err":"no ab12ab12...","ok":true}`,
+		`"none":null`, `"raw":"01020304..."`, `"bytes":"01020304..."`, `"took":{"d":"3s"}`, `"from":"203.0.113.0/24:80"`} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("the line lost %s: %s", kept, got)
+		}
+	}
+	if len(got) > 2000 {
+		t.Errorf("%d bytes: %s", len(got), got)
+	}
+}
+
+func TestNoWholeRequestAndNothingHuge(t *testing.T) {
+	r := httptest.NewRequest("GET", "/of/alice?x=1", nil)
+	r.Header.Set("X-Mine", "alice")
+	wide := make([][]string, 50)
+	for i := range wide {
+		wide[i] = slices.Repeat([]string{"word"}, 50)
+	}
+	got := line(t, slog.LevelInfo, func(l *slog.Logger) {
+		l.Info("x", "r", r, "copy", *r, "in", map[string]any{"r": r, "resp": &http.Response{Request: r}}, "wide", wide, "lines", []byte("one\ntwo"))
+	})
+	if strings.Contains(got, "alice") || len(got) > 1000 || !strings.Contains(got, `"lines":"one\ntwo"`) {
+		t.Errorf("%d bytes: %.1500s", len(got), got)
 	}
 }

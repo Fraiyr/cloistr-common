@@ -211,7 +211,7 @@ Do not use it for addresses from the service's own configuration (a database, an
 
 ### logsafe
 
-The one door for a service's log lines, for the rule that a line never holds a secret, a person's name or address, a whole key or a whole request. Standard library only.
+The one door for a service's log lines, for the rule that a line never holds a secret, a person's name or address, a whole key or a whole request. Standard library only, `logsafe/zapsafe` aside.
 
 ```go
 import "git.aegis-hq.xyz/coldforge/cloistr-common/logsafe"
@@ -223,7 +223,8 @@ if err != nil {
 }
 ```
 
-- Attributes such as `username`, `email`, `path`, `url`, `body`, `filename` and `cookie` are left out. Name more of your own: `logsafe.New(w, level, "board", "label")`.
+- Attributes such as `username`, `email`, `path`, `url`, `body`, `filename` and `cookie` are left out. Name more of your own: `logsafe.New(w, level, "board", "label")`. The same one level down: in maps, structs, lists, groups and JSON.
+- A service that logs with zap: `zapsafe.NewZap(logsafe.New(w, level))` from `logsafe/zapsafe`. Only that package needs zap.
 - Every other text, error texts of libraries and foreign servers included, is cleaned: keys and hashes to 8 characters, URLs to their host, tokens, passwords, `name@domain`, what a database quotes back; internet addresses to /24 or /48; cut at 1,000 bytes, errors at 300.
 - Log the **route** (`/lnurlp/:name`) under `route`, and a caller only at a refusal or a limit, as `client_net` or `peer_net`.
 - It cannot see a name inside a sentence. Prove the rule with one test that runs your main flows through this handler into a buffer and searches it for every name, address, key and token the test used (example: `internal/api/log_lines_test.go` in cloistr-me).

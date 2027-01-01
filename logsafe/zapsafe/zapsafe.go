@@ -1,14 +1,21 @@
-package logsafe
+// Package zapsafe lets a service that logs with zap use logsafe's door. It is a
+// package of its own so that services with slog do not build zap in.
+//
+//	level, err := logsafe.Level(os.Getenv("LOG_LEVEL"))
+//	logger := zapsafe.NewZap(logsafe.New(os.Stdout, level))
+package zapsafe
 
 import (
 	"context"
 	"log/slog"
+	"maps"
+	"slices"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
-// NewZap is a zap logger whose every line goes through h (usually New): for
+// NewZap is a zap logger whose every line goes through h (usually logsafe.New): for
 // services that log with zap. Fields, the message, errors and stack traces
 // are cleaned exactly as for a slog line.
 func NewZap(h slog.Handler) *zap.Logger {
@@ -62,8 +69,8 @@ func (c zapCore) Write(e zapcore.Entry, fs []zapcore.Field) error {
 	for _, f := range fs {
 		f.AddTo(enc)
 	}
-	for k, v := range enc.Fields {
-		r.AddAttrs(slog.Any(k, v))
+	for _, k := range slices.Sorted(maps.Keys(enc.Fields)) {
+		r.AddAttrs(slog.Any(k, enc.Fields[k]))
 	}
 	if e.LoggerName != "" {
 		r.AddAttrs(slog.String("logger", e.LoggerName))
