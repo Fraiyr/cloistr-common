@@ -50,6 +50,33 @@ var dropped = map[string]bool{
 	"user_agent": true, "referer": true, "claimed_x_real_ip": true,
 }
 
+// secretEnds are the ends of attribute names that are never written either:
+// access_token, clientSecret, X-Api-Key.
+var secretEnds = []string{"token", "password", "passphrase", "secret", "apikey", "privatekey", "cookie", "cookies"}
+
+// plain makes user_agent, userAgent and User-Agent one name.
+var plain = strings.NewReplacer("_", "", "-", "", ".", "")
+
+func plainKey(k string) string { return strings.ToLower(plain.Replace(k)) }
+
+func init() {
+	for k := range dropped {
+		dropped[plainKey(k)] = true
+	}
+}
+
+func isDropped(k string) bool {
+	if dropped[k] {
+		return true
+	}
+	for _, end := range secretEnds {
+		if strings.HasSuffix(k, end) {
+			return true
+		}
+	}
+	return false
+}
+
 // addrs attributes hold an internet address, written as its network only.
 var addrs = map[string]bool{"client_net": true, "peer_net": true}
 
@@ -59,22 +86,27 @@ var masks = []struct {
 }{
 	// Any address with a scheme: the host stays, since it says what failed.
 	{regexp.MustCompile(`\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`), maskURL},
-	// Signed headers and sign-in tokens, a cookie header to its end.
-	{regexp.MustCompile(`(?i)\b(set-)?cookie\\?["']?\s*[=:][^\n]+`), afterSign},
+	// The same inside another address, as a parameter.
+	{regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*%3A%2F%2F[^\s"'<>&]+`), fixed("<url>")},
+	// All cookies of the line, not only the first.
+	{regexp.MustCompile(`(?i)cookie\\?["']?\s*[=:][^\r\n]*`), afterSign},
+	// Signed headers and sign-in tokens.
 	{regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_=.-]{8,}`), afterWord},
 	{regexp.MustCompile(`(?i)\b(nostr|token)\s+[A-Za-z0-9+/_=.-]{16,}`), afterWord},
 	{regexp.MustCompile(`eyJ[A-Za-z0-9+/=_.-]{8,}`), fixed("<token>")},
-	{regexp.MustCompile(`(?i)token(=|\\?["']\s*:\s*)` + value), afterSign},
-	{regexp.MustCompile(`(?i)(password|passwd|secret|api_?key)\\?["']?\s*[=:]\s*` + value), afterSign},
+	// Also as the end of a longer name: access_token, client_secret, X-Api-Key.
+	{regexp.MustCompile(`(?i)(password|passwd|passphrase|secret|api[_-]?key|private[_-]?key)\\?["']?\s*[=:]\s*` + value), afterSign},
+	{regexp.MustCompile(`(?i)token\\?["']?\s*[=:]\s*` + value), maskToken},
 	// name@example.com, and bare Lightning invoices, npub, nsec and the like.
 	{regexp.MustCompile(`[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+`), fixed("<address>")},
 	{regexp.MustCompile(`(?i)(nsec|ncryptsec)1[a-z0-9]{6,}`), fixed("<secret>")},
 	{regexp.MustCompile(`(?i)(npub|nprofile|nevent|note|naddr)1[a-z0-9]{10,}`), short},
 	{regexp.MustCompile(`(?i)\b(lnbc|lntb|lnurl)[a-z0-9]{12,}`), short},
 	// Keys, event ids, file hashes, signatures and pieces of them, also glued to
-	// a word. Our own order numbers stay: support needs them, they name nobody.
-	{regexp.MustCompile(`\bord_[0-9a-f]{32}\b|[0-9a-fA-F]{16,}`), func(s string) string {
-		if strings.HasPrefix(s, "ord_") {
+	// a word. Only ids a service makes itself (ord_ and 32 characters) stay:
+	// support needs them, and they name nobody.
+	{regexp.MustCompile(`\b[a-zA-Z]+_[0-9a-f]{32}\b|[0-9a-fA-F]{16,}`), func(s string) string {
+		if strings.Contains(s, "_") {
 			return s
 		}
 		return short(s)
@@ -92,13 +124,25 @@ var masks = []struct {
 }
 
 // value is what follows password= and the like, quoted or not.
-const value = `(\\?"[^"]*"|'[^']*'|[^\s"',;&]+)`
+const value = `(\\?"[^"]*"?|'[^']*'?|[^\s"',;&]+)`
 
 func short(s string) string { return s[:8] + "..." }
 
 func afterSign(s string) string { return s[:strings.IndexAny(s, "=:")+1] + "<secret>" }
 
 func afterWord(s string) string { return s[:strings.IndexAny(s, " \t\n")] + " <secret>" }
+
+// maskToken leaves "refresh token: connection refused" readable: after a colon
+// and a space a plain word is a sentence going on, not a token.
+func maskToken(s string) string {
+	i := strings.IndexAny(s, "=:")
+	value := s[i+1:]
+	word := strings.TrimLeft(value, " \t")
+	if s[i] == ':' && word != value && len(word) < 20 && !strings.ContainsAny(word, `"'0123456789`) {
+		return s
+	}
+	return s[:i+1] + "<secret>"
+}
 
 // maskIPv6 gets anything with two colons: an address, perhaps with the
 // punctuation around it, or a time of day, which stays.
@@ -194,7 +238,7 @@ func text(s string, most int) string {
 func New(w io.Writer, level slog.Leveler, drop ...string) slog.Handler {
 	own := make(map[string]bool, len(drop))
 	for _, k := range drop {
-		own[strings.ToLower(k)] = true
+		own[plainKey(k)] = true
 	}
 	return handler{slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level}), own}
 }
@@ -249,7 +293,7 @@ func (h handler) cleanAll(as []slog.Attr) []slog.Attr {
 }
 
 func (h handler) clean(a slog.Attr) (slog.Attr, bool) {
-	if k := strings.ToLower(a.Key); dropped[k] || h.drop[k] {
+	if k := plainKey(a.Key); isDropped(k) || h.drop[k] {
 		return a, false
 	}
 	addr := addrs[strings.ToLower(a.Key)]

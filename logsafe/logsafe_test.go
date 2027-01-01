@@ -66,6 +66,63 @@ func TestText(t *testing.T) {
 	}
 }
 
+// Found by the library's owner in review; the last ones are from Stash's own version.
+func TestText_Secrets(t *testing.T) {
+	const s3 = "s3cr3tvalue1"
+	for _, in := range []string{
+		"access_token=" + s3, `{"access_token":"` + s3 + `"}`, "token: " + s3, `"token": "` + s3 + `"`,
+		"client_secret=" + s3, "db_password=" + s3, "private_key=" + s3, "X-Api-Key: " + s3, "apiKey=" + s3,
+		`"password":"my ` + s3 + ` pass"`, `password='my ` + s3 + `'`, `"password":"never closed ` + s3,
+		"Cookie: theme=x; session=" + s3, "Set-Cookie: a=" + s3 + "; Path=/",
+		"back=https%3A%2F%2Fx.org%2F" + s3, "user_" + key, "blob_" + key + ".png", key + "_thumb",
+		strings.ToUpper(key),
+	} {
+		got := Text(in)
+		if strings.Contains(got, s3) || strings.Contains(strings.ToLower(got), key[:9]) {
+			t.Errorf("%s\n got %s", in, got)
+		}
+	}
+}
+
+func TestText_LeavesOrdinaryTextAsItIs(t *testing.T) {
+	for _, s := range []string{
+		"application/octet-stream", "http://cloistr-blossom.cloistr.svc:8085", "deadbeef", "1735689600", "",
+		"refused at 12:30:45, 2026-12-31T10:20", "refresh token: connection refused", "3 tokens left", "invalid token",
+	} {
+		if got := Text(s); got != s {
+			t.Errorf("Text(%q) = %q", s, got)
+		}
+	}
+}
+
+func TestText_ShortIPv6(t *testing.T) {
+	for in, want := range map[string]string{
+		"from 2a00::1234 now":                           "from 2a00::/48 now",
+		"from 2001:db8::1 now":                          "from 2001:db8::/48 now",
+		"http: panic serving [2001:db8:1:2:3:4:5:6]:80": "http: panic serving [2001:db8:1::/48]:80",
+	} {
+		if got := Text(in); got != want {
+			t.Errorf("%s\n got %s\nwant %s", in, got, want)
+		}
+	}
+}
+
+func TestLine_KeysHoweverTheyAreWritten(t *testing.T) {
+	got := line(t, slog.LevelInfo, func(l *slog.Logger) {
+		l.With("sessionToken", "s3cr3t").Info("m", "access_token", "s3cr3t", "client-secret", "s3cr3t", "userName", "alice",
+			"User-Agent", "alice", "data", []byte("for alice@x.example "+key), "list", []string{key, "b"},
+			"nested", []any{map[string]any{"authors": []string{key}}}, "tokens", 3)
+	})
+	for _, never := range []string{"s3cr3t", "alice", key[:9], "[102 "} {
+		if strings.Contains(got, never) {
+			t.Errorf("the line holds %q: %s", never, got)
+		}
+	}
+	if !strings.Contains(got, `"data":"for <address> ab12ab12..."`) || !strings.Contains(got, `"tokens":3`) {
+		t.Errorf("the line lost something: %s", got)
+	}
+}
+
 func TestLine(t *testing.T) {
 	got := line(t, slog.LevelInfo, func(l *slog.Logger) {
 		l.With("username", "alice", "pubkey", key).WithGroup("g").Error("failed for alice@x.example",
