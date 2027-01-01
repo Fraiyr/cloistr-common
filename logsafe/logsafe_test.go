@@ -437,7 +437,7 @@ func TestAwkwardValues(t *testing.T) {
 }
 
 func FuzzText(f *testing.F) {
-	for _, s := range []string{"Bearer\rabcdefghijk", "\"token\": x", "::1:", "ord_" + key, "https://a@b?c", "Nostr\f" + key, "s.CAES...", "(b.x9Yz12345…", `{"a":[1]}`} {
+	for _, s := range []string{"Bearer\rabcdefghijk", "\"token\": x", "::1:", "ord_" + key, "https://a@b?c", "Nostr\f" + key, "s.CAES...", "(b.x9Yz12345…", `parse \"a\\\"b\": (at "`, `{"a":[1]}`} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {

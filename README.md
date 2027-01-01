@@ -226,7 +226,7 @@ if err != nil {
 - Attributes such as `username`, `email`, `path`, `url`, `body`, `filename` and `cookie` are left out. Name more of your own: `logsafe.New(w, level, "board", "label")`. The same one level down: in maps, structs, lists, groups and JSON.
 - An id the service makes itself (`ord_` and 32 characters) is cut like any other, unless its word is named: `logsafe.KeepIDs(logsafe.New(w, level), "ord")`. Never name a session or a key.
 - A service that logs with zap: `zapsafe.NewZap(logsafe.New(w, level))` from `logsafe/zapsafe`. Only that package needs zap.
-- Every other text, error texts of libraries and foreign servers included, is cleaned: keys and hashes to 8 characters, URLs to their host, tokens, passwords, `name@domain`, what a database quotes back; internet addresses to /24 or /48; cut at 1,000 bytes, errors at 300.
+- Every other text, error texts of libraries and foreign servers included, is cleaned: keys and hashes to 8 characters, URLs to their host, tokens, passwords, `name@domain`, what a database quotes back, and what a library quotes because it could not parse it (`parse "...": invalid port "..."`); internet addresses to /24 or /48; cut at 1,000 bytes, errors at 300, a Go stack trace at 8,000.
 - Log the **route** (`/lnurlp/:name`) under `route`, and a caller only at a refusal or a limit, as `client_net` or `peer_net`.
 - It cannot see a name inside a sentence. Prove the rule with one test that runs your main flows through this handler into a buffer and searches it for every name, address, key and token the test used (example: `internal/api/log_lines_test.go` in cloistr-me).
 - It does not cover what bypasses `slog`: a framework's own crash or access printer, and the web server in front.

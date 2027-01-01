@@ -46,6 +46,10 @@ const maxRead = 32 << 10
 // maxError is the same for an error, whose text others write.
 const maxError = 300
 
+// maxTrace is the same for a Go stack trace, which says nothing once it is cut
+// short; each of its lines may be maxText long.
+const maxTrace = 8000
+
 // dropped attributes are never written, whatever they hold: who somebody is,
 // where they are, what they wrote, or what proves who they are.
 var dropped = map[string]bool{
@@ -111,7 +115,7 @@ var masks = []struct {
 	{regexp.MustCompile(`(?i)(password|passwd|passphrase|secret|api[_-]?key|private[_-]?key)\\?["']?\s*[=:]\s*` + value), afterSign},
 	{regexp.MustCompile(`(?i)token\\?["']?\s*[=:]\s*` + value), maskToken},
 	// name@example.com, and bare Lightning invoices, npub, nsec and the like.
-	{regexp.MustCompile(`[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+`), fixed("<address>")},
+	{regexp.MustCompile(`[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+`), maskAddress},
 	{regexp.MustCompile(`(?i)(nsec|ncryptsec)1[a-z0-9]{6,}`), fixed("<secret>")},
 	{regexp.MustCompile(`(?i)(npub|nprofile|nevent|note|naddr)1[a-z0-9]{10,}`), short},
 	{regexp.MustCompile(`(?i)\b(lnbc|lntb|lnurl)[a-z0-9]{12,}`), short},
@@ -187,6 +191,79 @@ func oldVaultToken(s string) string {
 		return s
 	}
 	return s[:i-2] + "<token>" + s[i+len(token):]
+}
+
+// moduleVersion is the end of net@v0.50.0, a directory in every stack trace.
+var moduleVersion = regexp.MustCompile(`@v\d+\.\d+\.\d+(-[\w.]*\d{14}-[0-9a-f]{12})?$`)
+
+func maskAddress(s string) string {
+	if moduleVersion.MatchString(s) {
+		return s
+	}
+	return "<address>"
+}
+
+// unparsed is where a library begins to quote what it could not parse. That may
+// be an address with a password, or only a piece of one, which no mask knows:
+// parse "postgres://u:SEC/RET@db": invalid port ":SEC" after host.
+var unparsed = regexp.MustCompile(`(?:\b(?i:parse|parsing|invalid (?:port|ip:port|URL escape|character)|bad bits after slash:) |\bParse(?:Addr|AddrPort|Prefix)\(|\(at )(\\*)"`)
+
+// maskUnparsed leaves out everything in those quotes. The quotes can themselves
+// be escaped, in JSON within a text, and so can quotes between them: n
+// backslashes before the first quote say how many the last one has.
+func maskUnparsed(s string) string {
+	var out strings.Builder
+	for {
+		at := unparsed.FindStringSubmatchIndex(s)
+		if at == nil {
+			out.WriteString(s)
+			return out.String()
+		}
+		n := at[3] - at[2]
+		out.WriteString(s[:at[1]] + "...")
+		s = s[at[1]:]
+		slashes, end := 0, len(s) // never closed: somebody cut it
+	scan:
+		for i := range len(s) {
+			switch s[i] {
+			case '\\':
+				slashes++
+				continue
+			case '\n':
+				end = i
+				break scan
+			case '"':
+				if slashes >= n && (slashes-n)%(2*(n+1)) == 0 {
+					end = i - n
+					break scan
+				}
+			}
+			slashes = 0
+		}
+		s = s[end:]
+		if closing := strings.Repeat(`\`, n) + `"`; strings.HasPrefix(s, closing) {
+			out.WriteString(closing)
+			s = s[len(closing):]
+		}
+	}
+}
+
+// traceLine is a line of a stack trace that names a place in the code.
+var traceLine = regexp.MustCompile(`(?m)^\s+\S+\.go:\d+( \+0x[0-9a-f]+)?\r?$`)
+
+// cutTrace is a cleaned stack trace at its greatest length, in whole lines.
+func cutTrace(s string) (string, bool) {
+	var out strings.Builder
+	for l := range strings.Lines(s) {
+		if len(l) > maxText {
+			l = strings.ToValidUTF8(l[:maxText], "") + "... (cut)\n"
+		}
+		if out.Len()+len(l) > maxTrace {
+			return out.String(), true
+		}
+		out.WriteString(l)
+	}
+	return out.String(), false
 }
 
 func maskURL(s string) string {
@@ -269,6 +346,7 @@ func (keep ids) text(s string, most int) (out string) {
 		s = s[:maxRead]
 		s = s[:strings.LastIndexAny(s, " \t\r\n,;")+1]
 	}
+	s = maskUnparsed(s)
 	for _, m := range masks {
 		with := m.with
 		if with == nil {
@@ -276,7 +354,11 @@ func (keep ids) text(s string, most int) (out string) {
 		}
 		s = m.find.ReplaceAllStringFunc(s, with)
 	}
-	if len(s) > most {
+	if len(s) > most && len(traceLine.FindAllStringIndex(s, 2)) == 2 {
+		var cut bool
+		s, cut = cutTrace(s)
+		long = long || cut
+	} else if len(s) > most {
 		s, long = strings.ToValidUTF8(s[:most], ""), true
 	}
 	if long {
