@@ -84,7 +84,7 @@ export RELAY_LIST=wss://my-relay.com
 export USE_CLOISTR_FALLBACK=false
 ```
 
-A failed read is an error (`relayprefs.ErrReadFailed`), never the defaults, and is not cached. Use your service's own relays until the next call succeeds.
+A failed read is an error (`relayprefs.ErrReadFailed`), never the defaults, and is not cached. Use your service's own relays until the next call succeeds. Anything but a public key of 64 hex characters is `relayprefs.ErrInvalidPubkey`, and nobody is asked: decode an npub first.
 
 ### relayread
 
