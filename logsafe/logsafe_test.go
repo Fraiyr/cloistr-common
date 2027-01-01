@@ -333,6 +333,28 @@ type node struct {
 	Kids   []*node
 }
 
+func TestText_VaultTokens(t *testing.T) {
+	old := "AbCdEfGhIjKlMnOpQrStUvWx"
+	for in, want := range map[string]string{
+		"bad hvs.CAESIJ-x_9zQ refused":          "bad <token> refused",
+		"hvb.AAAAAQJ1 hvr.AAAAAQK2":             "<token> <token>",
+		"(hvs.CAES...) id_hvs.CAESIJ9z":         "(<token>...) id_<token>",
+		"bad s." + old + " refused":             "bad <token> refused",
+		"s." + old:                              "<token>",
+		`"s.` + old[:23] + `7", b.` + old + ".": `"<token>", <token>.`,
+		"x_r." + old:                            "x_<token>",
+		// Ordinary text.
+		"it is. Then s. 12 and e.g. this, i.e. that": "it is. Then s. 12 and e.g. this, i.e. that",
+		"s.internationalizationally s.Close failed":  "s.internationalizationally s.Close failed",
+		"errors." + old + " s." + old + "Yz":         "errors." + old + " s." + old + "Yz",
+		"host vault-s.example.org":                   "host vault-s.example.org",
+	} {
+		if got := Text(in); got != want {
+			t.Errorf("%s\n got %s\nwant %s", in, got, want)
+		}
+	}
+}
+
 // A line that cannot be written well is still written, soon, and never ends
 // the service. Most of these are from the library's owner.
 func TestAwkwardValues(t *testing.T) {

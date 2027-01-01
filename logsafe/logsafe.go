@@ -103,6 +103,10 @@ var masks = []struct {
 	{regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_=.-]{8,}`), afterWord},
 	{regexp.MustCompile(`(?i)\b(nostr|token)\s+[A-Za-z0-9+/_=.-]{16,}`), afterWord},
 	{regexp.MustCompile(`eyJ[A-Za-z0-9+/=_.-]{8,}`), fixed("<token>")},
+	// The key store's (Vault), wherever they stand: hvs., hvb. and hvr., also cut
+	// short; and the older s., b. and r. with exactly 24 characters.
+	{regexp.MustCompile(`hv[sbr]\.[A-Za-z0-9_-]{4,}`), fixed("<token>")},
+	{regexp.MustCompile(`(^|[^A-Za-z0-9])[sbr]\.[A-Za-z0-9]{24}\b`), oldVaultToken},
 	// Also as the end of a longer name: access_token, client_secret, X-Api-Key.
 	{regexp.MustCompile(`(?i)(password|passwd|passphrase|secret|api[_-]?key|private[_-]?key)\\?["']?\s*[=:]\s*` + value), afterSign},
 	{regexp.MustCompile(`(?i)token\\?["']?\s*[=:]\s*` + value), maskToken},
@@ -170,6 +174,16 @@ func maskIPv6(s string) string {
 }
 
 func fixed(to string) func(string) string { return func(string) string { return to } }
+
+// oldVaultToken leaves a word in small letters alone: 24 random characters are
+// never that, "s.internationalizationally" is.
+func oldVaultToken(s string) string {
+	i := len(s) - 26
+	if s[i+2:] == strings.ToLower(s[i+2:]) && !strings.ContainsAny(s[i+2:], "0123456789") {
+		return s
+	}
+	return s[:i] + "<token>"
+}
 
 func maskURL(s string) string {
 	scheme, rest, _ := strings.Cut(s, "://")
