@@ -7,8 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"git.aegis-hq.xyz/coldforge/cloistr-common/logsafe"
 	"go.uber.org/zap"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-common/logsafe"
 )
 
 func TestZapLinesAreCleaned(t *testing.T) {
