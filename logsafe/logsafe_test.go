@@ -2,7 +2,10 @@ package logsafe
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"log/slog"
 	"strings"
 	"testing"
@@ -21,19 +24,38 @@ func TestText(t *testing.T) {
 	for in, want := range map[string]string{
 		"owner " + key:                        "owner ab12ab12...",
 		"no such user alice@cloistr.xyz here": "no such user <address> here",
-		`Get "https://pay.example/cb?amount=5&comment=for+anna": EOF`:   `Get "https://pay.example/...": EOF`,
-		"https://u:pw@pay.example":                                      "https://pay.example",
-		"bunker://" + key + "?secret=s3":                                "bunker://...",
-		"postgres://cloistr:hunter2@db/x":                               "postgres://...",
-		"host=db password=hunter2 dbname=x":                             "host=db password=<secret> dbname=x",
-		"Authorization: Bearer abcdefghijklmnopqrstuvwxyz":              "Authorization: Bearer <secret>",
-		"Cookie: auth_token=eyJhbGciOiJI.eyJzdWIiOiIx.c2ln":             "Cookie:<secret>",
-		"nsec1" + strings.Repeat("q", 58):                               "<secret>",
-		"pay lnbc10n1" + strings.Repeat("x", 80):                        "pay lnbc10n1...",
-		`pq: duplicate key Key (username, domain)=(alice, cloistr.xyz)`: `pq: duplicate key Key (username, domain)=(...)`,
-		"dial tcp 203.0.113.77:443: timeout":                            "dial tcp 203.0.113.0/24:443: timeout",
-		"from 2001:db8:1:2:3:4:5:6":                                     "from 2001:db8:1::/48",
-		"order ord_" + key[:32] + " at 12:30:45 v1.12.0":                "order ord_" + key[:32] + " at 12:30:45 v1.12.0",
+		`Get "https://pay.example/cb?amount=5&comment=for+anna": EOF`:        `Get "https://pay.example/...": EOF`,
+		"https://u:pw@pay.example":                                           "https://pay.example",
+		"bunker://" + key + "?secret=s3":                                     "bunker://...",
+		"postgres://cloistr:hunter2@db/x":                                    "postgres://...",
+		"host=db password=hunter2 dbname=x":                                  "host=db password=<secret> dbname=x",
+		"Authorization: Bearer abcdefghijklmnopqrstuvwxyz":                   "Authorization: Bearer <secret>",
+		"Cookie: auth_token=eyJhbGciOiJI.eyJzdWIiOiIx.c2ln":                  "Cookie:<secret>",
+		"nsec1" + strings.Repeat("q", 58):                                    "<secret>",
+		"pay lnbc10n1" + strings.Repeat("x", 80):                             "pay lnbc10n1...",
+		`pq: duplicate key Key (username, domain)=(alice, cloistr.xyz)`:      `pq: duplicate key Key (username, domain)=(...)`,
+		"dial tcp 203.0.113.77:443: timeout":                                 "dial tcp 203.0.113.0/24:443: timeout",
+		"from 2001:db8:1:2:3:4:5:6":                                          "from 2001:db8:1::/48",
+		"panic serving [2001:db8:1:2:3:4:5:6]:80":                            "panic serving [2001:db8:1::/48]:80",
+		"peer 2a02::5 refused":                                               "peer 2a02::/48 refused",
+		"peer 2a02::5: refused, addr:2a02::5":                                "peer 2a02::/48: refused, addr:2a02::/48",
+		"peer fe80::1%eth0 and ::ffff:203.0.113.77":                          "peer fe80::/48%eth0 and 203.0.113.0/24",
+		"peer 2a02:1:2:3:4:5:6:7:443 and ::ffff:203.0.113.77:443":            "peer <address> and <address>",
+		"networks 203.0.113.0/24 2a02::/48 10.0.0.0/8 stay":                  "networks 203.0.113.0/24 2a02::/48 10.0.0.0/8 stay",
+		"read tcp 10.0.0.169:443->203.0.113.77:51234: reset":                 "read tcp 10.0.0.0/24:443->203.0.113.0/24:51234: reset",
+		"127.0.0.1:8085 or [::1]:80 at 12:30:45, 2026-12-31T10:20":           "127.0.0.1:8085 or [::1]:80 at 12:30:45, 2026-12-31T10:20",
+		"Authorization: Nostr eyJpZCI6IjAxMjM0NTY3ODkifQ==":                  "Authorization: Nostr <secret>",
+		"sent eyJpZCI6IjAxMjM0NTY3ODkifQ== along":                            "sent <token> along",
+		"bad Bearer abcdef.ghi":                                              "bad Bearer <secret>",
+		"auth_token=abc&x=1 {\"token\":\"abc\"}":                             "auth_token=<secret>&x=1 {\"token\":<secret>}",
+		"password='two words' db_password: \"two words\" x":                  "password=<secret> db_password:<secret> x",
+		"Cookie: a=first; session=second":                                    "Cookie:<secret>",
+		"invalid token: expired":                                             "invalid token: expired",
+		"file_" + key + ".enc x" + key[:16]:                                  "file_ab12ab12....enc xab12ab12...",
+		"npub1qwertyuiopasdfgh":                                              "npub1qwe...",
+		"(name)=(a) b) already exists":                                       "(name)=(...) already exists",
+		"application/octet-stream deadbeef 1735689600 notebookconfiguration": "application/octet-stream deadbeef 1735689600 notebookconfiguration",
+		"order ord_" + key[:32] + " at 12:30:45 v1.12.0":                     "order ord_" + key[:32] + " at 12:30:45 v1.12.0",
 	} {
 		if got := Text(in); got != want {
 			t.Errorf("%s\n got %s\nwant %s", in, got, want)
@@ -73,13 +95,64 @@ func TestNew_DropsWhatTheServiceNames(t *testing.T) {
 	}
 }
 
-func TestLevel(t *testing.T) {
-	for in, want := range map[string]slog.Level{"": slog.LevelInfo, "nonsense": slog.LevelInfo, "debug": slog.LevelDebug, "WARN": slog.LevelWarn, "error": slog.LevelError} {
-		if got := Level(in); got != want {
-			t.Errorf("Level(%q) = %v, want %v", in, got, want)
+// Structures are written as text, so that nothing inside them escapes.
+func TestValuesThatAreNotText(t *testing.T) {
+	type item struct{ Password, Owner string }
+	got := line(t, slog.LevelInfo, func(l *slog.Logger) {
+		l.Info("x", "list", []string{key, "b"}, "filter", []any{map[string]any{"authors": []string{strings.ToUpper(key)}}},
+			"raw", []byte("for alice@x.example"), "json", json.RawMessage(`{"token":"hunter2"}`), "item", item{"hunter2", key}, key, 1,
+			"count", 1234567890123456789, "error", fmt.Errorf("get: %w", errors.New("plain")), "nothing", nil)
+	})
+	for _, never := range []string{key[:9], strings.ToUpper(key[:9]), "alice", "97 108 105", "hunter2"} {
+		if strings.Contains(got, never) {
+			t.Errorf("the line holds %q: %s", never, got)
 		}
 	}
-	if got := line(t, Level("warn"), func(l *slog.Logger) { l.Info("quiet"); l.Warn("loud") }); strings.Contains(got, "quiet") || !strings.Contains(got, "loud") {
+	for _, kept := range []string{`"count":1234567890123456789`, `"error":"get: plain"`, `"ab12ab12...":1`} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("the line lost %s: %s", kept, got)
+		}
+	}
+}
+
+func TestErrorTextIsCut(t *testing.T) {
+	got := line(t, slog.LevelInfo, func(l *slog.Logger) { l.Error("x", "error", errors.New(strings.Repeat("ä ", 5000))) })
+	if len(got) > 1000 || !strings.Contains(got, "(cut)") || strings.Contains(got, "\ufffd") {
+		t.Errorf("%d bytes: %s", len(got), got)
+	}
+}
+
+// Libraries and net/http use log.Print.
+func TestTheStandardLoggerGoesThroughIt(t *testing.T) {
+	var buf bytes.Buffer
+	old, flags, w := slog.Default(), log.Flags(), log.Writer()
+	t.Cleanup(func() { slog.SetDefault(old); log.SetFlags(flags); log.SetOutput(w) })
+	slog.SetDefault(slog.New(New(&buf, slog.LevelInfo)))
+	log.Printf("http: panic serving 203.0.113.77:80: %s", key)
+	if got := buf.String(); !strings.Contains(got, "serving 203.0.113.0/24:80: ab12ab12...") || strings.Contains(got, key) {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestNetwork(t *testing.T) {
+	for in, want := range map[string]string{"203.0.113.77": "203.0.113.0/24", "203.0.113.0/24": "203.0.113.0/24", "2a02::5": "2a02::/48",
+		"[2001:db8::1]": "2001:db8::/48", "::ffff:10.0.0.5": "10.0.0.0/24", "fe80::1%eth0": "fe80::/48", "alice": "", "": ""} {
+		if got := Network(in); got != want {
+			t.Errorf("Network(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLevel(t *testing.T) {
+	for in, want := range map[string]slog.Level{"": slog.LevelInfo, "debug": slog.LevelDebug, "WARN": slog.LevelWarn, "error": slog.LevelError} {
+		if got, err := Level(in); got != want || err != nil {
+			t.Errorf("Level(%q) = %v, %v, want %v", in, got, err, want)
+		}
+	}
+	if got, err := Level("loud"); got != slog.LevelInfo || err == nil {
+		t.Errorf("a wrong name: %v, %v", got, err)
+	}
+	if got := line(t, slog.LevelWarn, func(l *slog.Logger) { l.Info("quiet"); l.Warn("loud") }); strings.Contains(got, "quiet") || !strings.Contains(got, "loud") {
 		t.Errorf("at warn: %s", got)
 	}
 }

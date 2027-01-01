@@ -216,11 +216,15 @@ The one door for a service's log lines, for the rule that a line never holds a s
 ```go
 import "git.aegis-hq.xyz/coldforge/cloistr-common/logsafe"
 
-slog.SetDefault(slog.New(logsafe.New(os.Stdout, logsafe.Level(os.Getenv("LOG_LEVEL")))))
+level, err := logsafe.Level(os.Getenv("LOG_LEVEL")) // a wrong name is info, and an error to log
+slog.SetDefault(slog.New(logsafe.New(os.Stdout, level)))
+if err != nil {
+	slog.Warn("log level not understood", "error", err)
+}
 ```
 
 - Attributes such as `username`, `email`, `path`, `url`, `body`, `filename` and `cookie` are left out. Name more of your own: `logsafe.New(w, level, "board", "label")`.
-- Every other text, error texts of libraries and foreign servers included, is cleaned: keys and hashes to 8 characters, URLs to their host, tokens, passwords, `name@domain`, what a database quotes back; internet addresses to /24 or /48; cut at 1,000 characters.
+- Every other text, error texts of libraries and foreign servers included, is cleaned: keys and hashes to 8 characters, URLs to their host, tokens, passwords, `name@domain`, what a database quotes back; internet addresses to /24 or /48; cut at 1,000 bytes, errors at 300.
 - Log the **route** (`/lnurlp/:name`) under `route`, and a caller only at a refusal or a limit, as `client_net` or `peer_net`.
 - It cannot see a name inside a sentence. Prove the rule with one test that runs your main flows through this handler into a buffer and searches it for every name, address, key and token the test used (example: `internal/api/log_lines_test.go` in cloistr-me).
 - It does not cover what bypasses `slog`: a framework's own crash or access printer, and the web server in front.

@@ -6,7 +6,11 @@
 // place is enough to break it, and because error texts come from libraries and
 // foreign servers that know nothing of it.
 //
-//	slog.SetDefault(slog.New(logsafe.New(os.Stdout, logsafe.Level(os.Getenv("LOG_LEVEL")))))
+//	level, err := logsafe.Level(os.Getenv("LOG_LEVEL"))
+//	slog.SetDefault(slog.New(logsafe.New(os.Stdout, level)))
+//	if err != nil {
+//		slog.Warn("log level not understood", "error", err)
+//	}
 //
 // Also hand it net/http's own complaints, which name the caller's address
 // (http.Server.ErrorLog = slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn)),
@@ -18,6 +22,7 @@ package logsafe
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -28,6 +33,9 @@ import (
 
 // maxText is how much of one text is kept. Foreign servers answer with pages.
 const maxText = 1000
+
+// maxError is the same for an error, whose text others write.
+const maxError = 300
 
 // dropped attributes are never written, whatever they hold: who somebody is,
 // where they are, what they wrote, or what proves who they are.
@@ -51,21 +59,67 @@ var masks = []struct {
 }{
 	// Any address with a scheme: the host stays, since it says what failed.
 	{regexp.MustCompile(`\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`), maskURL},
-	// Signed headers and sign-in tokens.
-	{regexp.MustCompile(`(?i)\b(bearer|nostr|token|basic)\s+[A-Za-z0-9+/_=.-]{16,}`), func(s string) string { return s[:strings.IndexAny(s, " \t\n")] + " <secret>" }},
-	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.?[A-Za-z0-9_-]*`), fixed("<token>")},
-	{regexp.MustCompile(`(?i)\btoken=[^\s"',;&]+`), fixed("token=<secret>")},
-	{regexp.MustCompile(`(?i)\b(password|passwd|secret|api_?key|cookie)(["']?\s*[=:]\s*["']?)[^\s"',;&]+`), func(s string) string { return s[:strings.IndexAny(s, "=:")+1] + "<secret>" }},
+	// Signed headers and sign-in tokens, a cookie header to its end.
+	{regexp.MustCompile(`(?i)\b(set-)?cookie\\?["']?\s*[=:][^\n]+`), afterSign},
+	{regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_=.-]{8,}`), afterWord},
+	{regexp.MustCompile(`(?i)\b(nostr|token)\s+[A-Za-z0-9+/_=.-]{16,}`), afterWord},
+	{regexp.MustCompile(`eyJ[A-Za-z0-9+/=_.-]{8,}`), fixed("<token>")},
+	{regexp.MustCompile(`(?i)token(=|\\?["']\s*:\s*)` + value), afterSign},
+	{regexp.MustCompile(`(?i)(password|passwd|secret|api_?key)\\?["']?\s*[=:]\s*` + value), afterSign},
 	// name@example.com, and bare Lightning invoices, npub, nsec and the like.
 	{regexp.MustCompile(`[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+`), fixed("<address>")},
-	{regexp.MustCompile(`(?i)\b(nsec|ncryptsec)1[a-z0-9]+`), fixed("<secret>")},
-	{regexp.MustCompile(`(?i)\b(npub|nprofile|nevent|note|naddr|lnbc|lntb|lnurl)1?[a-z0-9]{12,}`), func(s string) string { return s[:8] + "..." }},
-	// Keys, event ids, file hashes, signatures.
-	{regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`), func(s string) string { return s[:8] + "..." }},
+	{regexp.MustCompile(`(?i)(nsec|ncryptsec)1[a-z0-9]{6,}`), fixed("<secret>")},
+	{regexp.MustCompile(`(?i)(npub|nprofile|nevent|note|naddr)1[a-z0-9]{10,}`), short},
+	{regexp.MustCompile(`(?i)\b(lnbc|lntb|lnurl)[a-z0-9]{12,}`), short},
+	// Keys, event ids, file hashes, signatures and pieces of them, also glued to
+	// a word. Our own order numbers stay: support needs them, they name nobody.
+	{regexp.MustCompile(`\bord_[0-9a-f]{32}\b|[0-9a-fA-F]{16,}`), func(s string) string {
+		if strings.HasPrefix(s, "ord_") {
+			return s
+		}
+		return short(s)
+	}},
 	// What a database quotes back: Key (username)=(alice).
-	{regexp.MustCompile(`\)=\([^)]*\)`), fixed(")=(...)")},
-	{regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}\b`), Network},
-	{regexp.MustCompile(`\[?\b[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){3,7}\b\]?`), Network},
+	{regexp.MustCompile(`\)=\([^\n]*\)`), fixed(")=(...)")},
+	// IPv6 first: ::ffff:203.0.113.77 holds an IPv4 address.
+	{regexp.MustCompile(`[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:.]*(/\d{1,3}\b)?`), maskIPv6},
+	{regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}\b(/\d{1,3}\b)?`), func(s string) string {
+		if n := Network(s); n != "" {
+			return n
+		}
+		return s
+	}},
+}
+
+// value is what follows password= and the like, quoted or not.
+const value = `(\\?"[^"]*"|'[^']*'|[^\s"',;&]+)`
+
+func short(s string) string { return s[:8] + "..." }
+
+func afterSign(s string) string { return s[:strings.IndexAny(s, "=:")+1] + "<secret>" }
+
+func afterWord(s string) string { return s[:strings.IndexAny(s, " \t\n")] + " <secret>" }
+
+// maskIPv6 gets anything with two colons: an address, perhaps with the
+// punctuation around it, or a time of day, which stays.
+func maskIPv6(s string) string {
+	if n := Network(s); n != "" {
+		return n
+	}
+	in := strings.TrimRight(s, ":.")
+	end := s[len(in):]
+	lead := ""
+	if strings.HasPrefix(in, ":") && !strings.HasPrefix(in, "::") {
+		lead, in = ":", in[1:]
+	}
+	if n := Network(in); n != "" {
+		return lead + n + end
+	}
+	// An address with its port behind it, or something else worth hiding.
+	if strings.Contains(in, "::") || strings.Count(in, ":") >= 3 {
+		return lead + "<address>" + end
+	}
+	return s
 }
 
 func fixed(to string) func(string) string { return func(string) string { return to } }
@@ -91,31 +145,45 @@ func maskURL(s string) string {
 }
 
 // Network is the network an internet address belongs to (/24, or /48 for
-// IPv6), which is all a line may hold. Anything else comes back as "".
+// IPv6), which is all a line may hold. This machine itself (127.0.0.1, ::1) and
+// what is already a network stay as they are; anything else comes back as "".
 func Network(s string) string {
-	a, err := netip.ParseAddr(strings.Trim(s, "[]"))
+	s = strings.Trim(s, "[]")
+	if p, err := netip.ParsePrefix(s); err == nil && p.Bits() <= keepBits(p.Addr()) {
+		return p.String()
+	}
+	s, _, _ = strings.Cut(s, "/")
+	a, err := netip.ParseAddr(s)
 	if err != nil {
 		return ""
 	}
 	a = a.Unmap().WithZone("")
-	bits := 48
-	if a.Is4() {
-		bits = 24
+	if a.IsLoopback() || a.IsUnspecified() {
+		return a.String()
 	}
-	p, err := a.Prefix(bits)
+	p, err := a.Prefix(keepBits(a))
 	if err != nil {
 		return ""
 	}
 	return p.String()
 }
 
+func keepBits(a netip.Addr) int {
+	if a.Is4() {
+		return 24
+	}
+	return 48
+}
+
 // Text is s as a line may hold it.
-func Text(s string) string {
+func Text(s string) string { return text(s, maxText) }
+
+func text(s string, most int) string {
 	for _, m := range masks {
 		s = m.find.ReplaceAllStringFunc(s, m.with)
 	}
-	if len(s) > maxText {
-		s = strings.ToValidUTF8(s[:maxText], "") + "... (cut)"
+	if len(s) > most {
+		s = strings.ToValidUTF8(s[:most], "") + "... (cut)"
 	}
 	return s
 }
@@ -131,13 +199,17 @@ func New(w io.Writer, level slog.Leveler, drop ...string) slog.Handler {
 	return handler{slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level}), own}
 }
 
-// Level reads LOG_LEVEL (debug, info, warn, error). Anything else is info.
-func Level(s string) slog.Level {
+// Level reads LOG_LEVEL (debug, info, warn, error; empty is info). Any other
+// value is info and an error, for the service to log once its logger stands.
+func Level(s string) (slog.Level, error) {
 	var l slog.Level
-	if s == "" || l.UnmarshalText([]byte(s)) != nil {
-		return slog.LevelInfo
+	if s == "" {
+		return slog.LevelInfo, nil
 	}
-	return l
+	if err := l.UnmarshalText([]byte(s)); err != nil {
+		return slog.LevelInfo, fmt.Errorf("LOG_LEVEL %q is not debug, info, warn or error; using info", s)
+	}
+	return l, nil
 }
 
 type handler struct {
@@ -163,7 +235,7 @@ func (h handler) WithAttrs(as []slog.Attr) slog.Handler {
 }
 
 func (h handler) WithGroup(name string) slog.Handler {
-	return handler{h.next.WithGroup(name), h.drop}
+	return handler{h.next.WithGroup(Text(name)), h.drop}
 }
 
 func (h handler) cleanAll(as []slog.Attr) []slog.Attr {
@@ -180,6 +252,8 @@ func (h handler) clean(a slog.Attr) (slog.Attr, bool) {
 	if k := strings.ToLower(a.Key); dropped[k] || h.drop[k] {
 		return a, false
 	}
+	addr := addrs[strings.ToLower(a.Key)]
+	a.Key = Text(a.Key)
 	v := a.Value.Resolve()
 	switch v.Kind() {
 	case slog.KindBool, slog.KindInt64, slog.KindUint64, slog.KindFloat64, slog.KindDuration, slog.KindTime:
@@ -187,12 +261,21 @@ func (h handler) clean(a slog.Attr) (slog.Attr, bool) {
 	case slog.KindGroup:
 		return slog.Attr{Key: a.Key, Value: slog.GroupValue(h.cleanAll(v.Group())...)}, true
 	case slog.KindString:
-		if addrs[a.Key] {
+		if addr {
 			return slog.String(a.Key, Network(v.String())), true
 		}
 		return slog.String(a.Key, Text(v.String())), true
 	}
 	// Errors, pointers, maps and structs: as text, so that nothing inside them
-	// escapes the masks.
-	return slog.String(a.Key, Text(fmt.Sprint(v.Any()))), true
+	// escapes the masks. With field names, since the masks go by them.
+	switch x := v.Any().(type) {
+	case error:
+		return slog.String(a.Key, text(fmt.Sprint(x), maxError)), true
+	case []byte:
+		return slog.String(a.Key, Text(string(x))), true
+	case json.RawMessage:
+		return slog.String(a.Key, Text(string(x))), true
+	default:
+		return slog.String(a.Key, Text(fmt.Sprintf("%+v", x))), true
+	}
 }
