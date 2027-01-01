@@ -40,6 +40,9 @@ import (
 // maxText is how much of one text is kept. Foreign servers answer with pages.
 const maxText = 1000
 
+// maxRead is how much of one text is looked at.
+const maxRead = 32 << 10
+
 // maxError is the same for an error, whose text others write.
 const maxError = 300
 
@@ -130,7 +133,7 @@ func short(s string) string { return s[:8] + "..." }
 
 func afterSign(s string) string { return s[:strings.IndexAny(s, "=:")+1] + "<secret>" }
 
-func afterWord(s string) string { return s[:strings.IndexAny(s, " \t\n")] + " <secret>" }
+func afterWord(s string) string { return s[:strings.IndexAny(s, " \t\n\f\r")] + " <secret>" }
 
 // maskToken leaves "refresh token: connection refused" readable: after a colon
 // and a space a plain word is a sentence going on, not a token.
@@ -233,7 +236,21 @@ func (keep ids) hex(s string) string {
 	return s[:i] + short(s[i:])
 }
 
-func (keep ids) text(s string, most int) string {
+// unreadable stands for what made the cleaning itself fail: writing a line must
+// never take a service down.
+const unreadable = "(left out: could not be read)"
+
+func (keep ids) text(s string, most int) (out string) {
+	defer func() {
+		if recover() != nil {
+			out = unreadable
+		}
+	}()
+	long := len(s) > maxRead
+	if long { // at the end of a word, so that no half of a name is left
+		s = s[:maxRead]
+		s = s[:strings.LastIndexAny(s, " \t\r\n,;")+1]
+	}
 	for _, m := range masks {
 		with := m.with
 		if with == nil {
@@ -242,7 +259,10 @@ func (keep ids) text(s string, most int) string {
 		s = m.find.ReplaceAllStringFunc(s, with)
 	}
 	if len(s) > most {
-		s = strings.ToValidUTF8(s[:most], "") + "... (cut)"
+		s, long = strings.ToValidUTF8(s[:most], ""), true
+	}
+	if long {
+		s += "... (cut)"
 	}
 	return s
 }
@@ -325,18 +345,22 @@ func (h handler) cleanAll(as []slog.Attr) []slog.Attr {
 	return out
 }
 
-func (h handler) clean(a slog.Attr) (slog.Attr, bool) {
+func (h handler) clean(a slog.Attr) (out slog.Attr, ok bool) {
 	if h.never(a.Key) {
 		return a, false
 	}
 	key := h.text(a.Key)
+	defer func() {
+		if recover() != nil {
+			out, ok = slog.String(key, unreadable), true
+		}
+	}()
 	switch v := a.Value.Resolve(); v.Kind() {
 	case slog.KindBool, slog.KindInt64, slog.KindUint64, slog.KindFloat64, slog.KindDuration, slog.KindTime:
 		return slog.Attr{Key: key, Value: v}, true
-	case slog.KindGroup:
-		return slog.Attr{Key: key, Value: slog.GroupValue(h.cleanAll(v.Group())...)}, true
 	default:
-		x := h.value(a.Key, v.Any(), 0)
+		left := maxValues
+		x := h.value(a.Key, v.Any(), 0, &left)
 		if _, ok := x.(string); !ok {
 			if b, err := json.Marshal(x); err != nil || len(b) > maxValue {
 				x = "(left out: too large, or not to be written as JSON)"
@@ -351,45 +375,51 @@ func (h handler) never(key string) bool {
 	return isDropped(k) || h.drop[k]
 }
 
-// maxDepth and maxItems bound what one value writes, and end one that holds itself.
+// These bound what one attribute writes and costs, and end one that holds itself.
 const (
-	maxDepth = 6
-	maxItems = 50
-	maxValue = 4000 // bytes
+	maxDepth  = 6
+	maxItems  = 50   // in one list or map
+	maxValues = 1000 // in the whole attribute, all levels together
+	maxValue  = 4000 // bytes
 )
 
 // value is v, which stands under key, as a line may hold it: maps, structs,
 // lists and JSON keep their shape and lose what is never written, at any
-// depth; everything else becomes cleaned text.
-func (h handler) value(key string, v any, depth int) any {
-	if depth > maxDepth {
+// depth; everything else becomes cleaned text. left is how many values the
+// attribute may still look at.
+func (h handler) value(key string, v any, depth int, left *int) any {
+	if *left--; depth > maxDepth || *left < 0 {
 		return "(cut)"
 	}
 	switch x := v.(type) {
 	case nil, bool, json.Number, time.Time:
 		return x
 	case string:
-		return h.str(key, x, depth)
+		return h.str(key, x, depth, left)
 	case error:
 		return h.ids.text(fmt.Sprint(x), maxError)
 	case slog.Attr:
-		return h.value(key, []slog.Attr{x}, depth)
+		return h.value(key, []slog.Attr{x}, depth, left)
 	case []slog.Attr:
 		out := map[string]any{}
-		for _, a := range x {
+		for i, a := range x {
+			if i == maxItems || *left <= 0 {
+				out["..."] = "(cut)"
+				break
+			}
 			if !h.never(a.Key) {
-				out[h.text(a.Key)] = h.value(a.Key, a.Value, depth+1)
+				out[h.text(a.Key)] = h.value(a.Key, a.Value, depth+1, left)
 			}
 		}
 		return out
 	case slog.Value:
-		return h.value(key, x.Resolve().Any(), depth)
+		return h.value(key, x.Resolve().Any(), depth, left)
 	case slog.LogValuer:
-		return h.value(key, slog.AnyValue(x), depth+1)
+		return h.value(key, slog.AnyValue(x), depth+1, left)
 	case json.RawMessage:
-		return h.str(key, string(x), depth)
+		return h.str(key, string(x), depth, left)
 	case fmt.Stringer:
-		return h.str(key, fmt.Sprint(x), depth)
+		return h.str(key, fmt.Sprint(x), depth, left)
 	}
 
 	r := reflect.ValueOf(v)
@@ -401,12 +431,16 @@ func (h handler) value(key string, v any, depth int) any {
 		if r.IsNil() {
 			return nil
 		}
-		return h.value(key, r.Elem().Interface(), depth+1)
+		return h.value(key, r.Elem().Interface(), depth+1, left)
 	case reflect.Map:
 		out := map[string]any{}
-		for it := r.MapRange(); it.Next() && len(out) < maxItems; {
+		for i, it := 0, r.MapRange(); it.Next(); i++ {
+			if i == maxItems || *left <= 0 {
+				out["..."] = "(cut)"
+				break
+			}
 			if k := fmt.Sprint(it.Key().Interface()); !h.never(k) {
-				out[h.text(k)] = h.value(k, it.Value().Interface(), depth+1)
+				out[h.text(k)] = h.value(k, it.Value().Interface(), depth+1, left)
 			}
 		}
 		return out
@@ -423,46 +457,48 @@ func (h handler) value(key string, v any, depth int) any {
 				name = f.Name
 			}
 			if f.IsExported() && !h.never(f.Name) && !h.never(name) {
-				out[name] = h.value(name, r.Field(i).Interface(), depth+1)
+				out[name] = h.value(name, r.Field(i).Interface(), depth+1, left)
 			}
 		}
 		return out
 	case reflect.Slice, reflect.Array:
 		if r.Type().Elem().Kind() == reflect.Uint8 {
 			// Printed as a list of numbers, no mask would understand them.
-			b := make([]byte, r.Len())
-			reflect.Copy(reflect.ValueOf(b), r)
+			b := make([]byte, min(r.Len(), maxRead+1))
+			for i := range b { // not reflect.Copy, which fails for a named byte type
+				b[i] = byte(r.Index(i).Uint())
+			}
 			if r.Kind() == reflect.Slice && utf8.Valid(b) && !bytes.ContainsFunc(b, unprintable) {
-				return h.str(key, string(b), depth)
+				return h.str(key, string(b), depth, left)
 			}
 			return h.text(hex.EncodeToString(b))
 		}
 		out := []any{}
 		for i := range r.Len() {
-			if i == maxItems {
+			if i == maxItems || *left <= 0 {
 				out = append(out, "(cut)")
 				break
 			}
-			out = append(out, h.value(key, r.Index(i).Interface(), depth+1))
+			out = append(out, h.value(key, r.Index(i).Interface(), depth+1, left))
 		}
 		return out
 	case reflect.String:
-		return h.str(key, r.String(), depth)
+		return h.str(key, r.String(), depth, left)
 	}
 	return h.text(fmt.Sprint(v)) // functions, channels, complex numbers
 }
 
 // str cleans a text by what it is: an internet address, JSON, or a sentence.
-func (h handler) str(key, s string, depth int) any {
+func (h handler) str(key, s string, depth int, left *int) any {
 	if addrs[strings.ToLower(key)] {
 		return Network(s)
 	}
-	if t := strings.TrimSpace(s); strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
+	if t := strings.TrimSpace(s); len(t) <= maxRead && (strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")) {
 		var v any
 		d := json.NewDecoder(strings.NewReader(t))
 		d.UseNumber()
 		if d.Decode(&v) == nil && !d.More() {
-			return h.value(key, v, depth+1)
+			return h.value(key, v, depth+1, left)
 		}
 	}
 	switch strings.ToLower(key) {

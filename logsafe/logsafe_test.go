@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -317,4 +318,91 @@ func TestKeepIDs(t *testing.T) {
 	if got := line(t, slog.LevelInfo, log); strings.Contains(got, key[:9]) {
 		t.Errorf("with none named: %s", got)
 	}
+}
+
+type (
+	named    byte
+	badValue struct{}
+	emb      struct{ Username string }
+)
+
+func (badValue) LogValue() slog.Value { panic("alice") }
+
+type node struct {
+	Label2 string
+	Kids   []*node
+}
+
+// A line that cannot be written well is still written, soon, and never ends
+// the service. Most of these are from the library's owner.
+func TestAwkwardValues(t *testing.T) {
+	group := make([]slog.Attr, 50)
+	for i := range group {
+		group[i] = slog.Attr{Key: "g", Value: slog.GroupValue(group...)}
+	}
+	self := map[string]any{}
+	self["a"] = self
+	list, small, kids := make([]any, 50), make([]any, 6), make([]*node, 12)
+	for i := range list {
+		list[i] = list
+	}
+	for i := range small {
+		small[i] = small
+	}
+	for i := range kids {
+		kids[i] = &node{Label2: "x"}
+	}
+	for i := range kids {
+		kids[i].Kids = kids
+	}
+	type hidden struct {
+		emb
+		N int
+	}
+	wide := map[string]int{}
+	for i := range 200_000 {
+		wide[fmt.Sprintf("n%d_token", i)] = i
+	}
+	for name, c := range map[string]struct {
+		v    any
+		want string
+	}{
+		"named bytes":           {[]named("hello"), `"hello"`},
+		"array of named bytes":  {[3]named{1, 2, 3}, `"010203"`},
+		"named bytes in struct": {struct{ B []named }{[]named("hello")}, `{"B":"hello"}`},
+		"NaN inside":            {map[string]any{"a": math.Inf(1)}, `left out`},
+		"panicking LogValue":    {badValue{}, `"v":`},
+		"panicking inside":      {[]any{badValue{}}, `"v":`},
+		"a map without a map":   {map[any]any{1.5: "a", nil: "b"}, `"1.5":"a"`},
+		"embedded and hidden":   {hidden{emb{"alice"}, 7}, `{"N":7}`},
+		"map holds itself":      {self, `(cut)`},
+		"group holds itself":    {slog.GroupValue(group...), `"v":`},
+		"list 50 times itself":  {list, `"v":`},
+		"list 6 times itself":   {small, `"v":`},
+		"12 nodes, all linked":  {kids[0], `"v":`},
+		"a very wide map":       {wide, `"v":`},
+		"a very long text":      {strings.Repeat("Bearer abcdefgh@x ", 1_000_000), `(cut)`},
+		"very long JSON":        {"[" + strings.Repeat("1,", 5_000_000) + "1]", `(cut)`},
+	} {
+		start := time.Now()
+		got := line(t, slog.LevelInfo, func(l *slog.Logger) { l.Info("m", "v", c.v, "after", 1) })
+		if took := time.Since(start); took > 100*time.Millisecond*slowdown {
+			t.Errorf("%s: took %v", name, took)
+		}
+		if !strings.Contains(got, c.want) || !strings.Contains(got, `"after":1`) || strings.Contains(got, "alice") || len(got) > 6000 {
+			t.Errorf("%s: %d bytes: %.300s", name, len(got), got)
+		}
+	}
+}
+
+func FuzzText(f *testing.F) {
+	for _, s := range []string{"Bearer\rabcdefghijk", "\"token\": x", "::1:", "ord_" + key, "https://a@b?c", "Nostr\f" + key, `{"a":[1]}`} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if got := Text(s); got == unreadable {
+			t.Errorf("%q panicked", s)
+		}
+		line(t, slog.LevelInfo, func(l *slog.Logger) { l.Info(s, s, s, "v", []byte(s)) })
+	})
 }
