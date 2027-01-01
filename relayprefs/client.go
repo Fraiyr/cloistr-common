@@ -2,14 +2,20 @@ package relayprefs
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 )
 
 // ErrReadFailed means the preferences could not be read. It is never the same as
 // "this user has none", which returns the defaults.
 var ErrReadFailed = errors.New("relay preferences could not be read")
+
+// ErrInvalidPubkey: not a public key of 64 hex characters (an npub, say).
+// Nobody was asked.
+var ErrInvalidPubkey = errors.New("relayprefs: not a public key of 64 hex characters")
 
 // Client provides relay preference discovery for Cloistr services.
 type Client struct {
@@ -56,6 +62,11 @@ func NewClientFromEnv() (*Client, error) {
 // a source said so. If none could, the error wraps ErrReadFailed and nothing is
 // cached: the caller may use its own relays for now, and the next call asks again.
 func (c *Client) GetRelayPrefs(ctx context.Context, pubkey string) (*RelayPrefs, error) {
+	pubkey, err := hexPubkey(pubkey)
+	if err != nil {
+		return nil, err
+	}
+
 	// 1. Check cache first
 	if prefs, ok := c.cache.Get(pubkey); ok {
 		return prefs, nil
@@ -69,7 +80,7 @@ func (c *Client) GetRelayPrefs(ctx context.Context, pubkey string) (*RelayPrefs,
 	}
 
 	// No cloistr-relays found - try NIP-65 fallback
-	prefs, err := c.queryChain(ctx, pubkey, false)
+	prefs, err = c.queryChain(ctx, pubkey, false)
 	if prefs != nil {
 		// Not cached if the first read failed: cloistr-relays would win over
 		// this, and may exist.
@@ -196,10 +207,19 @@ func (c *Client) defaultPrefs(pubkey string) *RelayPrefs {
 	return prefs
 }
 
+// hexPubkey is pubkey in lower case, or ErrInvalidPubkey. It becomes part of an
+// address and of a relay's filter, and may come from a stranger.
+func hexPubkey(pubkey string) (string, error) {
+	if b, err := hex.DecodeString(pubkey); err != nil || len(b) != 32 {
+		return "", ErrInvalidPubkey
+	}
+	return strings.ToLower(pubkey), nil
+}
+
 // InvalidateCache removes cached preferences for a pubkey.
 // Call this when a user updates their relay preferences.
 func (c *Client) InvalidateCache(pubkey string) {
-	c.cache.Invalidate(pubkey)
+	c.cache.Invalidate(strings.ToLower(pubkey))
 }
 
 // InvalidateAllCache clears the entire cache.

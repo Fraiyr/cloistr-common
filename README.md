@@ -84,7 +84,7 @@ export RELAY_LIST=wss://my-relay.com
 export USE_CLOISTR_FALLBACK=false
 ```
 
-A failed read is an error (`relayprefs.ErrReadFailed`), never the defaults, and is not cached. Use your service's own relays until the next call succeeds.
+A failed read is an error (`relayprefs.ErrReadFailed`), never the defaults, and is not cached. Use your service's own relays until the next call succeeds. Anything but a public key of 64 hex characters is `relayprefs.ErrInvalidPubkey`, and nobody is asked: decode an npub first.
 
 ### relayread
 
@@ -208,6 +208,28 @@ relay, err := nostr.RelayConnect(ctx, url, nostr.WithHTTPClient(relays.HTTPClien
 `MaxBytes` is for one answer or one WebSocket message; go-nostr sets its own message limit (33 MB). `MaxConnBytes` limits everything one WebSocket receives, also under go-nostr: 32 MB unless set. Set it lower for a short query, and negative only for a subscription to a relay you trust that stays open. A crawler of strangers' relays sets it low, never negative.
 
 Do not use it for addresses from the service's own configuration (a database, an in-cluster relay). A refusal is faster than a time-out, so answer in the background or after a fixed time where that difference matters. A service whose network lets it out only through a proxy cannot use it.
+
+### logsafe
+
+The one door for a service's log lines, for the rule that a line never holds a secret, a person's name or address, a whole key or a whole request. Standard library only, `logsafe/zapsafe` aside.
+
+```go
+import "git.aegis-hq.xyz/coldforge/cloistr-common/logsafe"
+
+level, err := logsafe.Level(os.Getenv("LOG_LEVEL")) // a wrong name is info, and an error to log
+slog.SetDefault(slog.New(logsafe.New(os.Stdout, level)))
+if err != nil {
+	slog.Warn("log level not understood", "error", err)
+}
+```
+
+- Attributes such as `username`, `email`, `path`, `url`, `body`, `filename` and `cookie` are left out. Name more of your own: `logsafe.New(w, level, "board", "label")`. The same one level down: in maps, structs, lists, groups and JSON.
+- An id the service makes itself (`ord_` and 32 characters) is cut like any other, unless its word is named: `logsafe.KeepIDs(logsafe.New(w, level), "ord")`. Never name a session or a key.
+- A service that logs with zap: `zapsafe.NewZap(logsafe.New(w, level))` from `logsafe/zapsafe`. Only that package needs zap.
+- Every other text, error texts of libraries and foreign servers included, is cleaned: keys and hashes to 8 characters, URLs to their host, tokens, passwords, `name@domain`, what a database quotes back; internet addresses to /24 or /48; cut at 1,000 bytes, errors at 300.
+- Log the **route** (`/lnurlp/:name`) under `route`, and a caller only at a refusal or a limit, as `client_net` or `peer_net`.
+- It cannot see a name inside a sentence. Prove the rule with one test that runs your main flows through this handler into a buffer and searches it for every name, address, key and token the test used (example: `internal/api/log_lines_test.go` in cloistr-me).
+- It does not cover what bypasses `slog`: a framework's own crash or access printer, and the web server in front.
 
 ### errors
 
