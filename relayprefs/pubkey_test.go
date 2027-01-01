@@ -1,11 +1,14 @@
 package relayprefs
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 )
 
@@ -37,5 +40,34 @@ func TestGetRelayPrefs_RefusesWhatIsNoPubkey(t *testing.T) {
 	c.InvalidateCache(strings.ToUpper(key))
 	if _, err := c.GetRelayPrefs(t.Context(), key); err != nil || asked.Load() != 2 {
 		t.Errorf("after InvalidateCache: %v, asked %d times, want 2", err, asked.Load())
+	}
+}
+
+// Neither the line written nor the error returned, which services log too, holds
+// the whole key.
+func TestGetRelayPrefs_ErrorsDoNotNameTheKey(t *testing.T) {
+	key := strings.Repeat("ab", 32)
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	refused := errors.New("")
+	for name, base := range map[string]string{"gone": gone.URL, "no address": "http://bad host", "no scheme": "::"} {
+		var buf bytes.Buffer
+		old := log.Writer()
+		log.SetOutput(&buf)
+		_, err := NewClient(Config{InternalDiscovery: base, QueryRelays: []string{"ws" + strings.TrimPrefix(gone.URL, "http")}}).GetRelayPrefs(t.Context(), key)
+		log.SetOutput(old)
+		if !errors.Is(err, ErrReadFailed) {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got := buf.String() + err.Error(); strings.Contains(got, key[:16]) || !strings.Contains(got, "internal discovery") {
+			t.Errorf("%s: %s", name, got)
+		}
+		if name == "gone" {
+			refused = err
+		}
+	}
+	if !errors.Is(refused, syscall.ECONNREFUSED) {
+		t.Errorf("the cause is lost: %v", refused)
 	}
 }

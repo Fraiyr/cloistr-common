@@ -3,8 +3,10 @@ package relayprefs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -18,11 +20,11 @@ type discoveryResponse struct {
 
 // queryDiscovery queries a discovery service for relay preferences.
 func queryDiscovery(ctx context.Context, baseURL, pubkey string) (*RelayPrefs, error) {
-	url := fmt.Sprintf("%s/api/v1/relay-prefs/%s", baseURL, pubkey)
+	address := fmt.Sprintf("%s/api/v1/relay-prefs/%s", baseURL, pubkey)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		return nil, fmt.Errorf("creating request: %w", cause(err))
 	}
 
 	req.Header.Set("Accept", "application/json")
@@ -33,7 +35,7 @@ func queryDiscovery(ctx context.Context, baseURL, pubkey string) (*RelayPrefs, e
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("making request: %w", err)
+		return nil, fmt.Errorf("making request: %w", cause(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -61,4 +63,13 @@ func queryDiscovery(ctx context.Context, baseURL, pubkey string) (*RelayPrefs, e
 		Relays: dr.Relays,
 		Source: dr.Source,
 	}, nil
+}
+
+// cause is err without the address it happened at, which ends in the person's
+// whole public key. The caller names the service.
+func cause(err error) error {
+	if u := (*url.Error)(nil); errors.As(err, &u) {
+		return u.Err
+	}
+	return err
 }

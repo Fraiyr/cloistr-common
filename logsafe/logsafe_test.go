@@ -336,21 +336,40 @@ type node struct {
 func TestText_VaultTokens(t *testing.T) {
 	old := "AbCdEfGhIjKlMnOpQrStUvWx"
 	for in, want := range map[string]string{
-		"bad hvs.CAESIJ-x_9zQ refused":          "bad <token> refused",
-		"hvb.AAAAAQJ1 hvr.AAAAAQK2":             "<token> <token>",
-		"(hvs.CAES...) id_hvs.CAESIJ9z":         "(<token>...) id_<token>",
-		"bad s." + old + " refused":             "bad <token> refused",
-		"s." + old:                              "<token>",
-		`"s.` + old[:23] + `7", b.` + old + ".": `"<token>", <token>.`,
-		"x_r." + old:                            "x_<token>",
+		"bad hvs.CAESIJ-x_9zQ refused":                          "bad <token> refused",
+		"hvb.AAAAAQJ1 hvr.AAAAAQK2":                             "<token> <token>",
+		"(hvs.CAES...) id_hvs.CAESIJ9z":                         "(<token>...) id_<token>",
+		"bad s." + old + " refused":                             "bad <token> refused",
+		"s." + old:                                              "<token>",
+		`"s.` + old[:23] + `7", b.` + old + ".":                 `"<token>", <token>.`,
+		"x_r." + old:                                            "x_<token>",
+		"no s.CAESIJabcdef0123456789abcdef0123456789xyz-_Q now": "no <token> now",
+		"left s.CAESIJabc... (cut)":                             "left <token>... (cut)",
+		"left s.Ab3dEf0123... and b.x9Yz12345…":                 "left <token>... and <token>…",
+		"s." + old + "0123456789abcdef01":                       "<token>",
 		// Ordinary text.
-		"it is. Then s. 12 and e.g. this, i.e. that": "it is. Then s. 12 and e.g. this, i.e. that",
-		"s.internationalizationally s.Close failed":  "s.internationalizationally s.Close failed",
-		"errors." + old + " s." + old + "Yz":         "errors." + old + " s." + old + "Yz",
-		"host vault-s.example.org":                   "host vault-s.example.org",
+		"s.handleUploadCompletedByOwner s.waitingForIt... ok": "s.handleUploadCompletedByOwner s.waitingForIt... ok",
+		"it is. Then s. 12 and e.g. this, i.e. that":          "it is. Then s. 12 and e.g. this, i.e. that",
+		"s.internationalizationally s.Close failed":           "s.internationalizationally s.Close failed",
+		"errors." + old:            "errors." + old,
+		"host vault-s.example.org": "host vault-s.example.org",
 	} {
 		if got := Text(in); got != want {
 			t.Errorf("%s\n got %s\nwant %s", in, got, want)
+		}
+	}
+}
+
+// An error is cut at 300 characters: what the cut falls into was masked before.
+func TestErrorCutInsideASecret(t *testing.T) {
+	for _, secret := range []string{"s.CAESIJabcdef0123456789abcdef0123456789xyz", "hvs.CAESIJabcdef0123456789abcdef0123456789xyz", "s.AbCdEfGhIjKlMnOpQrStUvWx", key} {
+		for pad := 250; pad <= 310; pad++ {
+			got := line(t, slog.LevelInfo, func(l *slog.Logger) {
+				l.Error("x", "error", errors.New(strings.Repeat("a", pad-1)+" "+secret+" refused "+strings.Repeat("b ", 50)))
+			})
+			if strings.Contains(got, secret[:9]) || strings.Contains(got, "CAES") {
+				t.Fatalf("%s behind %d characters: %s", secret, pad, got)
+			}
 		}
 	}
 }
@@ -418,7 +437,7 @@ func TestAwkwardValues(t *testing.T) {
 }
 
 func FuzzText(f *testing.F) {
-	for _, s := range []string{"Bearer\rabcdefghijk", "\"token\": x", "::1:", "ord_" + key, "https://a@b?c", "Nostr\f" + key, `{"a":[1]}`} {
+	for _, s := range []string{"Bearer\rabcdefghijk", "\"token\": x", "::1:", "ord_" + key, "https://a@b?c", "Nostr\f" + key, "s.CAES...", "(b.x9Yz12345…", `{"a":[1]}`} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
