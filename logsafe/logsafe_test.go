@@ -60,7 +60,7 @@ func TestText(t *testing.T) {
 		"npub1qwertyuiopasdfgh":                                              "npub1qwe...",
 		"(name)=(a) b) already exists":                                       "(name)=(...) already exists",
 		"application/octet-stream deadbeef 1735689600 notebookconfiguration": "application/octet-stream deadbeef 1735689600 notebookconfiguration",
-		"order ord_" + key[:32] + " at 12:30:45 v1.12.0":                     "order ord_" + key[:32] + " at 12:30:45 v1.12.0",
+		"order ord_" + key[:32] + " at 12:30:45 v1.12.0":                     "order ord_ab12ab12... at 12:30:45 v1.12.0",
 	} {
 		if got := Text(in); got != want {
 			t.Errorf("%s\n got %s\nwant %s", in, got, want)
@@ -299,5 +299,22 @@ func TestNoWholeRequestAndNothingHuge(t *testing.T) {
 	})
 	if strings.Contains(got, "alice") || len(got) > 1000 || !strings.Contains(got, `"lines":"one\ntwo"`) {
 		t.Errorf("%d bytes: %.1500s", len(got), got)
+	}
+}
+
+// An id stays whole only under a word the service named itself.
+func TestKeepIDs(t *testing.T) {
+	id := key[:32]
+	log := func(l *slog.Logger) {
+		l.With("with", "ord_"+id).Info("paid ord_"+id+".", "error", errors.New("no ord_"+id), "in", map[string]any{"list": []string{"ord_" + id}},
+			"s", "sess_"+id+" sk_"+id+" word_"+id+" x_ord_"+id, "long", "ord_"+key, "bare", id)
+	}
+	var buf bytes.Buffer
+	log(slog.New(KeepIDs(New(&buf, slog.LevelInfo, "board"), "ord")))
+	if got := buf.String(); strings.Count(got, id) != 4 || !strings.Contains(got, `"s":"sess_ab12ab12... sk_ab12ab12... word_ab12ab12... x_ord_ab12ab12..."`) {
+		t.Errorf("with ord named: %s", got)
+	}
+	if got := line(t, slog.LevelInfo, log); strings.Contains(got, key[:9]) {
+		t.Errorf("with none named: %s", got)
 	}
 }

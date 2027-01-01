@@ -109,14 +109,8 @@ var masks = []struct {
 	{regexp.MustCompile(`(?i)(npub|nprofile|nevent|note|naddr)1[a-z0-9]{10,}`), short},
 	{regexp.MustCompile(`(?i)\b(lnbc|lntb|lnurl)[a-z0-9]{12,}`), short},
 	// Keys, event ids, file hashes, signatures and pieces of them, also glued to
-	// a word. Only ids a service makes itself (ord_ and 32 characters) stay:
-	// support needs them, and they name nobody.
-	{regexp.MustCompile(`\b[a-zA-Z]+_[0-9a-f]{32}\b|[0-9a-fA-F]{16,}`), func(s string) string {
-		if strings.Contains(s, "_") {
-			return s
-		}
-		return short(s)
-	}},
+	// a word; with is nil since it depends on the ids a service keeps.
+	{regexp.MustCompile(`(\b[a-zA-Z]+_)?[0-9a-fA-F]{16,}`), nil},
 	// What a database quotes back: Key (username)=(alice).
 	{regexp.MustCompile(`\)=\([^\n]*\)`), fixed(")=(...)")},
 	// IPv6 first: ::ffff:203.0.113.77 holds an IPv4 address.
@@ -226,16 +220,46 @@ func keepBits(a netip.Addr) int {
 }
 
 // Text is s as a line may hold it.
-func Text(s string) string { return text(s, maxText) }
+func Text(s string) string { return ids(nil).text(s, maxText) }
 
-func text(s string, most int) string {
+// ids are the words before an id that stays whole, see KeepIDs.
+type ids map[string]bool
+
+func (keep ids) hex(s string) string {
+	i := strings.IndexByte(s, '_') + 1
+	if i > 0 && len(s)-i == 32 && keep[s[:i-1]] {
+		return s
+	}
+	return s[:i] + short(s[i:])
+}
+
+func (keep ids) text(s string, most int) string {
 	for _, m := range masks {
-		s = m.find.ReplaceAllStringFunc(s, m.with)
+		with := m.with
+		if with == nil {
+			with = keep.hex
+		}
+		s = m.find.ReplaceAllStringFunc(s, with)
 	}
 	if len(s) > most {
 		s = strings.ToValidUTF8(s[:most], "") + "... (cut)"
 	}
 	return s
+}
+
+// KeepIDs is h, made by New, that leaves ids this service makes itself whole:
+// KeepIDs(h, "ord") keeps ord_ and 32 hex characters, since support needs order
+// numbers. Name only ids that open nothing and name nobody; never a session's.
+func KeepIDs(h slog.Handler, words ...string) slog.Handler {
+	l, ok := h.(handler)
+	if !ok {
+		return h
+	}
+	l.ids = ids{}
+	for _, w := range words {
+		l.ids[w] = true
+	}
+	return l
 }
 
 // New is the service's log handler: JSON lines at level and above, each of
@@ -246,7 +270,7 @@ func New(w io.Writer, level slog.Leveler, drop ...string) slog.Handler {
 	for _, k := range drop {
 		own[plainKey(k)] = true
 	}
-	return handler{slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level}), own}
+	return handler{slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level}), own, nil}
 }
 
 // Level reads LOG_LEVEL (debug, info, warn, error; empty is info). Any other
@@ -265,12 +289,15 @@ func Level(s string) (slog.Level, error) {
 type handler struct {
 	next slog.Handler
 	drop map[string]bool
+	ids  ids
 }
+
+func (h handler) text(s string) string { return h.ids.text(s, maxText) }
 
 func (h handler) Enabled(ctx context.Context, l slog.Level) bool { return h.next.Enabled(ctx, l) }
 
 func (h handler) Handle(ctx context.Context, r slog.Record) error {
-	out := slog.NewRecord(r.Time, r.Level, Text(r.Message), r.PC)
+	out := slog.NewRecord(r.Time, r.Level, h.text(r.Message), r.PC)
 	r.Attrs(func(a slog.Attr) bool {
 		if a, ok := h.clean(a); ok {
 			out.AddAttrs(a)
@@ -281,11 +308,11 @@ func (h handler) Handle(ctx context.Context, r slog.Record) error {
 }
 
 func (h handler) WithAttrs(as []slog.Attr) slog.Handler {
-	return handler{h.next.WithAttrs(h.cleanAll(as)), h.drop}
+	return handler{h.next.WithAttrs(h.cleanAll(as)), h.drop, h.ids}
 }
 
 func (h handler) WithGroup(name string) slog.Handler {
-	return handler{h.next.WithGroup(Text(name)), h.drop}
+	return handler{h.next.WithGroup(h.text(name)), h.drop, h.ids}
 }
 
 func (h handler) cleanAll(as []slog.Attr) []slog.Attr {
@@ -302,7 +329,7 @@ func (h handler) clean(a slog.Attr) (slog.Attr, bool) {
 	if h.never(a.Key) {
 		return a, false
 	}
-	key := Text(a.Key)
+	key := h.text(a.Key)
 	switch v := a.Value.Resolve(); v.Kind() {
 	case slog.KindBool, slog.KindInt64, slog.KindUint64, slog.KindFloat64, slog.KindDuration, slog.KindTime:
 		return slog.Attr{Key: key, Value: v}, true
@@ -344,14 +371,14 @@ func (h handler) value(key string, v any, depth int) any {
 	case string:
 		return h.str(key, x, depth)
 	case error:
-		return text(fmt.Sprint(x), maxError)
+		return h.ids.text(fmt.Sprint(x), maxError)
 	case slog.Attr:
 		return h.value(key, []slog.Attr{x}, depth)
 	case []slog.Attr:
 		out := map[string]any{}
 		for _, a := range x {
 			if !h.never(a.Key) {
-				out[Text(a.Key)] = h.value(a.Key, a.Value, depth+1)
+				out[h.text(a.Key)] = h.value(a.Key, a.Value, depth+1)
 			}
 		}
 		return out
@@ -379,7 +406,7 @@ func (h handler) value(key string, v any, depth int) any {
 		out := map[string]any{}
 		for it := r.MapRange(); it.Next() && len(out) < maxItems; {
 			if k := fmt.Sprint(it.Key().Interface()); !h.never(k) {
-				out[Text(k)] = h.value(k, it.Value().Interface(), depth+1)
+				out[h.text(k)] = h.value(k, it.Value().Interface(), depth+1)
 			}
 		}
 		return out
@@ -408,7 +435,7 @@ func (h handler) value(key string, v any, depth int) any {
 			if r.Kind() == reflect.Slice && utf8.Valid(b) && !bytes.ContainsFunc(b, unprintable) {
 				return h.str(key, string(b), depth)
 			}
-			return Text(hex.EncodeToString(b))
+			return h.text(hex.EncodeToString(b))
 		}
 		out := []any{}
 		for i := range r.Len() {
@@ -422,7 +449,7 @@ func (h handler) value(key string, v any, depth int) any {
 	case reflect.String:
 		return h.str(key, r.String(), depth)
 	}
-	return Text(fmt.Sprint(v)) // functions, channels, complex numbers
+	return h.text(fmt.Sprint(v)) // functions, channels, complex numbers
 }
 
 // str cleans a text by what it is: an internet address, JSON, or a sentence.
@@ -440,9 +467,9 @@ func (h handler) str(key, s string, depth int) any {
 	}
 	switch strings.ToLower(key) {
 	case "error", "err", "errorverbose":
-		return text(s, maxError)
+		return h.ids.text(s, maxError)
 	}
-	return Text(s)
+	return h.text(s)
 }
 
 func unprintable(r rune) bool { return unicode.IsControl(r) && !strings.ContainsRune("\n\r\t", r) }
