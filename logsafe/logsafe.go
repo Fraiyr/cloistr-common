@@ -42,6 +42,33 @@ var dropped = map[string]bool{
 	"user_agent": true, "referer": true, "claimed_x_real_ip": true,
 }
 
+// secretEnds are the ends of attribute names that are never written either:
+// access_token, clientSecret, X-Api-Key.
+var secretEnds = []string{"token", "password", "passphrase", "secret", "apikey", "privatekey", "cookie", "cookies"}
+
+// plain makes user_agent, userAgent and User-Agent one name.
+var plain = strings.NewReplacer("_", "", "-", "", ".", "")
+
+func plainKey(k string) string { return strings.ToLower(plain.Replace(k)) }
+
+func init() {
+	for k := range dropped {
+		dropped[plainKey(k)] = true
+	}
+}
+
+func isDropped(k string) bool {
+	if dropped[k] {
+		return true
+	}
+	for _, end := range secretEnds {
+		if strings.HasSuffix(k, end) {
+			return true
+		}
+	}
+	return false
+}
+
 // addrs attributes hold an internet address, written as its network only.
 var addrs = map[string]bool{"client_net": true, "peer_net": true}
 
@@ -51,24 +78,46 @@ var masks = []struct {
 }{
 	// Any address with a scheme: the host stays, since it says what failed.
 	{regexp.MustCompile(`\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`), maskURL},
+	// The same inside another address, as a parameter.
+	{regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*%3A%2F%2F[^\s"'<>&]+`), fixed("<url>")},
+	// All cookies of the line, not only the first.
+	{regexp.MustCompile(`(?i)\bcookie["']?\s*[=:][^\r\n]*`), func(s string) string { return s[:strings.IndexAny(s, "=:")+1] + "<secret>" }},
 	// Signed headers and sign-in tokens.
 	{regexp.MustCompile(`(?i)\b(bearer|nostr|token|basic)\s+[A-Za-z0-9+/_=.-]{16,}`), func(s string) string { return s[:strings.IndexAny(s, " \t\n")] + " <secret>" }},
 	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.?[A-Za-z0-9_-]*`), fixed("<token>")},
-	{regexp.MustCompile(`(?i)\btoken=[^\s"',;&]+`), fixed("token=<secret>")},
-	{regexp.MustCompile(`(?i)\b(password|passwd|secret|api_?key|cookie)(["']?\s*[=:]\s*["']?)[^\s"',;&]+`), func(s string) string { return s[:strings.IndexAny(s, "=:")+1] + "<secret>" }},
+	// Also as the end of a longer name: access_token, client_secret, X-Api-Key.
+	{regexp.MustCompile(`(?i)(password|passwd|passphrase|secret|api[_-]?key|private[_-]?key)["']?\s*[=:]\s*("[^"]*"?|'[^']*'?|[^\s"',;&]+)`), maskValue},
+	{regexp.MustCompile(`(?i)token["']?\s*[=:]\s*("[^"]*"?|'[^']*'?|[^\s"',;&]+)`), maskToken},
 	// name@example.com, and bare Lightning invoices, npub, nsec and the like.
 	{regexp.MustCompile(`[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+`), fixed("<address>")},
 	{regexp.MustCompile(`(?i)\b(nsec|ncryptsec)1[a-z0-9]+`), fixed("<secret>")},
 	{regexp.MustCompile(`(?i)\b(npub|nprofile|nevent|note|naddr|lnbc|lntb|lnurl)1?[a-z0-9]{12,}`), func(s string) string { return s[:8] + "..." }},
-	// Keys, event ids, file hashes, signatures.
+	// Keys, event ids, file hashes, signatures; whole ones also inside a name
+	// such as user_<key>. Shorter ones there are ids that a service makes itself.
+	{regexp.MustCompile(`[0-9a-fA-F]{64,}`), func(s string) string { return s[:8] + "..." }},
 	{regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`), func(s string) string { return s[:8] + "..." }},
 	// What a database quotes back: Key (username)=(alice).
 	{regexp.MustCompile(`\)=\([^)]*\)`), fixed(")=(...)")},
 	{regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}\b`), Network},
 	{regexp.MustCompile(`\[?\b[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){3,7}\b\]?`), Network},
+	{regexp.MustCompile(`\b[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4})?::[0-9a-fA-F]{1,4}\b`), Network},
 }
 
 func fixed(to string) func(string) string { return func(string) string { return to } }
+
+func maskValue(s string) string { return s[:strings.IndexAny(s, "=:")+1] + "<secret>" }
+
+// maskToken leaves "refresh token: connection refused" readable: after a colon
+// and a space a plain word is a sentence going on, not a token.
+func maskToken(s string) string {
+	i := strings.IndexAny(s, "=:")
+	value := s[i+1:]
+	word := strings.TrimLeft(value, " \t")
+	if s[i] == ':' && word != value && len(word) < 20 && !strings.ContainsAny(word, `"'0123456789`) {
+		return s
+	}
+	return s[:i+1] + "<secret>"
+}
 
 func maskURL(s string) string {
 	scheme, rest, _ := strings.Cut(s, "://")
@@ -126,7 +175,7 @@ func Text(s string) string {
 func New(w io.Writer, level slog.Leveler, drop ...string) slog.Handler {
 	own := make(map[string]bool, len(drop))
 	for _, k := range drop {
-		own[strings.ToLower(k)] = true
+		own[plainKey(k)] = true
 	}
 	return handler{slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level}), own}
 }
@@ -177,7 +226,7 @@ func (h handler) cleanAll(as []slog.Attr) []slog.Attr {
 }
 
 func (h handler) clean(a slog.Attr) (slog.Attr, bool) {
-	if k := strings.ToLower(a.Key); dropped[k] || h.drop[k] {
+	if k := plainKey(a.Key); isDropped(k) || h.drop[k] {
 		return a, false
 	}
 	v := a.Value.Resolve()
@@ -192,7 +241,11 @@ func (h handler) clean(a slog.Attr) (slog.Attr, bool) {
 		}
 		return slog.String(a.Key, Text(v.String())), true
 	}
+	// Bytes would be printed as a list of numbers, which no mask understands.
+	if b, ok := v.Any().([]byte); ok {
+		return slog.String(a.Key, Text(string(b))), true
+	}
 	// Errors, pointers, maps and structs: as text, so that nothing inside them
-	// escapes the masks.
+	// escapes the masks. Log no whole struct: its text does not name its fields.
 	return slog.String(a.Key, Text(fmt.Sprint(v.Any()))), true
 }
