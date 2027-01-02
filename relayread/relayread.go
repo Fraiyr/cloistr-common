@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
@@ -22,6 +23,11 @@ const DefaultTimeout = 7 * time.Second
 // ErrNoAnswer means the relay did not finish answering: it sent CLOSED, the
 // connection dropped, or time ran out. It is never the same as "no events".
 var ErrNoAnswer = errors.New("relay did not answer")
+
+// Quiet is an option for nostr.RelayConnect, and with nostr.WithRelayOptions for
+// a pool: without it go-nostr logs every NOTICE a relay sends, word for word,
+// and a stranger's words can name a person.
+var Quiet = nostr.WithNoticeHandler(func(string) {})
 
 // Query returns the stored events matching filter. An empty result with a nil
 // error means the relay said it has none (EOSE). Every other ending is an error
@@ -55,18 +61,33 @@ func Query(ctx context.Context, relay *nostr.Relay, filter nostr.Filter) ([]*nos
 			// go-nostr sends this only after every stored event was received.
 			return events, nil
 		case reason := <-sub.ClosedReason:
-			return nil, fmt.Errorf("%w: CLOSED: %s", ErrNoAnswer, reason)
+			return nil, fmt.Errorf("%w: CLOSED: %s", ErrNoAnswer, kind(reason))
 		case <-ctx.Done():
 			return nil, fmt.Errorf("%w: %w", ErrNoAnswer, ctx.Err())
 		}
 	}
 }
 
+// kind is the word before the colon of a relay's reason, one of those NIP-01 and
+// NIP-42 know. What follows is a stranger's sentence, which ends up in our log
+// lines and can name a person.
+func kind(reason string) string {
+	word, _, colon := strings.Cut(reason, ":")
+	if colon {
+		switch word {
+		case "duplicate", "pow", "blocked", "rate-limited", "invalid", "restricted", "mute", "error",
+			"auth-required", "unsupported":
+			return word
+		}
+	}
+	return "no known reason"
+}
+
 // ended says why a subscription stopped before EOSE.
 func ended(ctx context.Context, sub *nostr.Subscription) error {
 	select {
 	case reason := <-sub.ClosedReason:
-		return fmt.Errorf("%w: CLOSED: %s", ErrNoAnswer, reason)
+		return fmt.Errorf("%w: CLOSED: %s", ErrNoAnswer, kind(reason))
 	default:
 	}
 	if err := ctx.Err(); err != nil {

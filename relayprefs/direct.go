@@ -26,7 +26,7 @@ func queryRelayForCloistrPrefs(ctx context.Context, relayURL, pubkey string) (*R
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	relay, err := nostr.RelayConnect(ctx, relayURL)
+	relay, err := nostr.RelayConnect(ctx, relayURL, relayread.Quiet)
 	if err != nil {
 		return nil, fmt.Errorf("connecting to relay: %w", err)
 	}
@@ -59,7 +59,7 @@ func queryRelayForNIP65(ctx context.Context, relayURL, pubkey string) (*RelayPre
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	relay, err := nostr.RelayConnect(ctx, relayURL)
+	relay, err := nostr.RelayConnect(ctx, relayURL, relayread.Quiet)
 	if err != nil {
 		return nil, fmt.Errorf("connecting to relay: %w", err)
 	}

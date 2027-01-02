@@ -18,6 +18,8 @@ import (
 	"github.com/nbd-wtf/go-nostr/nip04"
 	"github.com/nbd-wtf/go-nostr/nip44"
 	"github.com/nbd-wtf/go-nostr/nip46"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-common/relayread"
 )
 
 // repeatAfter is how long a request goes unanswered before it is sent again.
@@ -111,7 +113,7 @@ func ConnectNIP46Signer(ctx context.Context, clientSK, bunkerURL string) (*NIP46
 		relays:   relays,
 		ck:       ck,
 		shared:   shared,
-		pool:     nostr.NewSimplePool(life),
+		pool:     nostr.NewSimplePool(life, nostr.WithRelayOptions(relayread.Quiet)),
 		cancel:   cancel,
 		ready:    make(chan struct{}),
 		waiting:  map[string]chan nip46.Response{},

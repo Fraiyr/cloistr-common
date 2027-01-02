@@ -1,12 +1,15 @@
 package crypto
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -88,6 +91,7 @@ func (r *stubRelay) serve(w http.ResponseWriter, req *http.Request) {
 			if evt.UnmarshalJSON(msg[1]) != nil {
 				continue
 			}
+			c.send(ctx, "NOTICE", "alice is not welcome")
 			c.send(ctx, "OK", evt.ID, true, "")
 			r.publish(ctx, &evt)
 		case "REQ":
@@ -276,6 +280,16 @@ func TestNIP46Signer_PublicKeyIsTheUsers(t *testing.T) {
 	}
 	if !s.CanEncrypt() {
 		t.Error("CanEncrypt = false, want true")
+	}
+}
+
+func TestNIP46Signer_NoticesAreNotLogged(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	connectStub(t, newStubBunker(t))
+	log.SetOutput(os.Stderr)
+	if buf.Len() > 0 {
+		t.Errorf("logged: %s", buf.String())
 	}
 }
 

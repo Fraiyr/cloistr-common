@@ -100,6 +100,8 @@ if err != nil {
 
 Required before replacing any replaceable or addressable event.
 
+Of a relay's reason for `CLOSED` the error keeps only the known word before the colon (`auth-required`, `restricted`, ...): the rest is a stranger's sentence and can name a person. go-nostr also logs every `NOTICE` word for word, so connect with `nostr.RelayConnect(ctx, url, relayread.Quiet)`, or `nostr.WithRelayOptions(relayread.Quiet)` for a pool.
+
 ### platform
 
 Unified access control, quota management, and usage tracking for Cloistr services. Supports both platform mode (shared PostgreSQL) and standalone mode (config-based).

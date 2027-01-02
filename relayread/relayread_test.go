@@ -97,12 +97,20 @@ func TestQuery_NotAnswered(t *testing.T) {
 		"CLOSED instead of EOSE": {func(send func(...any), id string) bool {
 			send("CLOSED", id, "error: database unavailable")
 			return true
-		}, "error: database unavailable"},
+		}, "CLOSED: error"},
+		"CLOSED since we must sign in": {func(send func(...any), id string) bool {
+			send("CLOSED", id, "auth-required: alice must sign in")
+			return true
+		}, "CLOSED: auth-required"},
+		"CLOSED with words of its own": {func(send func(...any), id string) bool {
+			send("CLOSED", id, "alice: may not read this")
+			return true
+		}, "CLOSED: no known reason"},
 		"CLOSED after some events": {func(send func(...any), id string) bool {
 			send("EVENT", id, evt)
 			send("CLOSED", id, "error: read failed")
 			return true
-		}, "error: read failed"},
+		}, "CLOSED: error"},
 		"the connection drops": {func(func(...any), string) bool { return false }, ""},
 		"silence":              {func(func(...any), string) bool { return true }, "deadline"},
 	}
@@ -120,6 +128,9 @@ func TestQuery_NotAnswered(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.says) {
 				t.Errorf("error %q does not say %q", err, tt.says)
+			}
+			if strings.Contains(err.Error(), "alice") || strings.Contains(err.Error(), "database") {
+				t.Errorf("error %q repeats the relay's own words", err)
 			}
 		})
 	}
