@@ -211,6 +211,15 @@ relay, err := nostr.RelayConnect(ctx, url, nostr.WithHTTPClient(relays.HTTPClien
 
 Do not use it for addresses from the service's own configuration (a database, an in-cluster relay). A refusal is faster than a time-out, so answer in the background or after a fixed time where that difference matters. A service whose network lets it out only through a proxy cannot use it.
 
+### pgdsn
+
+`pgdsn.Value(v)` quotes one value for a Postgres connection string that a service puts together itself. Without it a password with a space is cut, and its rest is read as settings or quoted in an error.
+
+```go
+dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
+    pgdsn.Value(host), port, pgdsn.Value(user), pgdsn.Value(password), pgdsn.Value(name), pgdsn.Value(sslmode))
+```
+
 ### logsafe
 
 The one door for a service's log lines, for the rule that a line never holds a secret, a person's name or address, a whole key or a whole request. Standard library only, `logsafe/zapsafe` aside.
