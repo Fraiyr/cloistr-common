@@ -16,6 +16,11 @@ func TestText_WhatCouldNotBeParsed(t *testing.T) {
 	for in, want := range map[string]string{
 		`parse "postgres://u:SEC/RET@h:5432/d": invalid port ":SEC" after host`:  `parse "...": invalid port "..." after host`,
 		`{"error":"parse \"redis://:SEC#x\": invalid port \":SEC\" after host"}`: `{"error":"parse \"...\": invalid port \"...\" after host"}`,
+		`pq: missing "=" after "SEC\"RET" in connection info string`:             `pq: missing "=" after "..." in connection info string`,
+		`{"error":"missing \"=\" after \"SEC\" in connection info string"}`:      `{"error":"missing \"=\" after \"...\" in connection info string"}`,
+		`pq: unrecognized configuration parameter "SEC" (42704)`:                 `pq: unrecognized configuration parameter "..." (42704)`,
+		`psql: error: invalid connection option "SEC"`:                           `psql: error: invalid connection option "..."`,
+		`missing "title" after "body"`:                                           `missing "title" after "body"`,
 		`cannot parse "never closed SEC`:                                         `cannot parse "...`,
 		"parse \"cut SEC\nnext line \"stays\"":                                   "parse \"...\nnext line \"stays\"",
 		`could not parse the "title" field`:                                      `could not parse the "title" field`,

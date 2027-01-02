@@ -206,7 +206,9 @@ func maskAddress(s string) string {
 // unparsed is where a library begins to quote what it could not parse. That may
 // be an address with a password, or only a piece of one, which no mask knows:
 // parse "postgres://u:SEC/RET@db": invalid port ":SEC" after host.
-var unparsed = regexp.MustCompile(`(?:\b(?i:parse|parsing|invalid (?:port|ip:port|URL escape|character)|bad bits after slash:) |\bParse(?:Addr|AddrPort|Prefix)\(|\(at )(\\*)"`)
+// An unquoted password with a space in a connection string (see pgdsn) ends up
+// as the name of a setting: the driver or the server quotes that one.
+var unparsed = regexp.MustCompile(`(?:\b(?i:parse|parsing|invalid (?:port|ip:port|URL escape|character)|bad bits after slash:|unrecognized configuration parameter|invalid connection option|missing \\*"=\\*" after) |\bParse(?:Addr|AddrPort|Prefix)\(|\(at )(\\*)"`)
 
 // maskUnparsed leaves out everything in those quotes. The quotes can themselves
 // be escaped, in JSON within a text, and so can quotes between them: n
