@@ -1,10 +1,13 @@
 package relayprefs
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,6 +58,7 @@ func newFakeRelay(t *testing.T, answers map[int]any) *fakeRelay {
 			if typ != "REQ" || len(filter.Kinds) == 0 {
 				continue
 			}
+			send("NOTICE", "alice is not welcome")
 			switch a := (*f.answers.Load())[filter.Kinds[0]].(type) {
 			case *nostr.Event:
 				send("EVENT", id, a)
@@ -92,7 +96,21 @@ func testPubkey(t *testing.T) string {
 	return pk
 }
 
-const failed = "error: database unavailable"
+const failed = "error: alice has no database"
+
+func TestTheRelaysOwnWordsAreNotLogged(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	relay := newFakeRelay(t, map[int]any{KindAppData: failed, KindRelayList: failed})
+	_, err := NewClient(Config{QueryRelays: []string{relay.url}}).GetRelayPrefs(t.Context(), testPubkey(t))
+	log.SetOutput(os.Stderr)
+	if got := buf.String(); strings.Contains(got, "alice") || !strings.Contains(got, "CLOSED: error") {
+		t.Errorf("logged: %s", got)
+	}
+	if err == nil || strings.Contains(err.Error(), "alice") {
+		t.Errorf("error: %v", err)
+	}
+}
 
 func TestGetRelayPrefs_FailedReadIsAnErrorAndNotCached(t *testing.T) {
 	relay := newFakeRelay(t, map[int]any{KindAppData: failed, KindRelayList: failed})
