@@ -103,6 +103,10 @@ var masks = []struct {
 	{regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_=.-]{8,}`), afterWord},
 	{regexp.MustCompile(`(?i)\b(nostr|token)\s+[A-Za-z0-9+/_=.-]{16,}`), afterWord},
 	{regexp.MustCompile(`eyJ[A-Za-z0-9+/=_.-]{8,}`), fixed("<token>")},
+	// The key store's (Vault), wherever they stand: hvs., hvb. and hvr., and the
+	// older s., b. and r.; also what somebody before us has left of one.
+	{regexp.MustCompile(`hv[sbr]\.[A-Za-z0-9_-]{4,}`), fixed("<token>")},
+	{regexp.MustCompile(`(^|[^A-Za-z0-9])[sbr]\.(CAES[A-Za-z0-9_-]*|[A-Za-z0-9_-]{8,}(\.\.\.|…)|[A-Za-z0-9_-]{24,})`), oldVaultToken},
 	// Also as the end of a longer name: access_token, client_secret, X-Api-Key.
 	{regexp.MustCompile(`(?i)(password|passwd|passphrase|secret|api[_-]?key|private[_-]?key)\\?["']?\s*[=:]\s*` + value), afterSign},
 	{regexp.MustCompile(`(?i)token\\?["']?\s*[=:]\s*` + value), maskToken},
@@ -170,6 +174,20 @@ func maskIPv6(s string) string {
 }
 
 func fixed(to string) func(string) string { return func(string) string { return to } }
+
+// oldVaultToken leaves words and names from code alone, such as
+// "s.internationalizationally" and "s.handleUploadCompletedByOwner". Random
+// characters have a digit, or are the 24 that the oldest kind always has.
+func oldVaultToken(s string) string {
+	i := strings.LastIndexAny(strings.TrimRight(s, ".…"), ".") + 1 // behind "s."
+	token := strings.TrimRight(s[i:], ".…")
+	random := strings.ContainsAny(token, "0123456789") || strings.HasPrefix(token, "CAES") ||
+		len(token) == 24 && strings.ToLower(token) != token
+	if !random {
+		return s
+	}
+	return s[:i-2] + "<token>" + s[i+len(token):]
+}
 
 func maskURL(s string) string {
 	scheme, rest, _ := strings.Cut(s, "://")
